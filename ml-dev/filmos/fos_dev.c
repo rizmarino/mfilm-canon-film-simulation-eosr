@@ -3552,7 +3552,7 @@ static int dev_step(struct fos_dev *d, int budget_ms)
                     if (t - t_plog >= 5000)
                     {
                         char pm[64];
-                        snprintf(pm, sizeof(pm), "dev: decoding %d%%", (int) (d->done * 100 / d->total));
+                        snprintf(pm, sizeof(pm), "dev: decoding %d%%", (int) (d->done / (d->total / 100 + 1)));
                         fos_port_log(pm);
                         t_plog = t;
                     }

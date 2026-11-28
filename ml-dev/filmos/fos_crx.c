@@ -30,6 +30,14 @@
 #include "fos_crx.h"
 #include <string.h>
 
+/* The whole decoder at -O3. The film OS module is built -Os, which leaves the decoder's small per-sample functions
+ * (symbol_l1, read_code, get_zeros, get_bits, predict_k: three quarters of a frame's time on a PC) as calls, six or so
+ * for every one of 31 million samples; eosr.14-18: ~28 s of a 42 s frame. (eosr.15/16 had this and froze, but so did
+ * eosr.17 without it, at priority 0x12: that was the cause.) */
+#ifdef __ARM__
+#pragma GCC optimize("O3")
+#endif
+
 /* the camera's fos.h declares these; so do we, so this file stands alone */
 void *fos_port_alloc(int size);
 void fos_port_free(void *p);
