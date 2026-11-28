@@ -33,6 +33,7 @@ int fos_crx_row(struct fos_crx *c, uint16_t *row);
 
 void fos_crx_close(struct fos_crx *c);
 
+void fos_crx_set_buf_kb(int kb);                 /* what each stream reads at a time, 32..256 KB (default 64) */
 int fos_crx_bufsize(const struct fos_crx *c);   /* what each stream reads from the file at a time */
 int fos_crx_bits(const struct fos_crx *c);   /* sample precision, e.g. 14 */
 

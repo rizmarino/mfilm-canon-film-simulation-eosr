@@ -30,19 +30,13 @@
 #include "fos_crx.h"
 #include <string.h>
 
-/* The whole decoder at -O3: the film OS module is built -Os, and this is where a frame on the camera spends most of
- * its time (eosr.14: ~28 s of 42) */
-#ifdef __ARM__
-#pragma GCC optimize("O3")
-#endif
-
 /* the camera's fos.h declares these; so do we, so this file stands alone */
 void *fos_port_alloc(int size);
 void fos_port_free(void *p);
 
 #define BUF_SIZE 32768          /* the smallest a band reads at a time, and the header's window: was 4096, when on the
                          * camera 6,500+ small reads took ~2 min a frame (2026-11-28) */
-#define BUF_BIG  131072         /* what a band reads at a time when the camera has the memory: a read took ~18 ms
+#define BUF_BIG  65536          /* what a band reads at a time when the camera has the memory: a read took ~18 ms
                          * whatever its size (4 KB, 32 KB: eosr.5-13; 64 KB: 16 ms), so the fewer the better */
 #define MAX_K 24                /* sanity limit of the Golomb parameter (valid streams use <= 16) */
 
@@ -914,6 +908,14 @@ void fos_crx_close(struct fos_crx *c)
     fos_port_free(c);
 }
 
+/* how much each stream reads at a time, in KB: set by the port (eosr.15's 128 KB froze the camera in fos_crx_open, or
+ * its -O3 did: which, ML/DARKROOM/PRIO.TXT's second number tries) */
+static int g_buf_kb = BUF_BIG / 1024;
+void fos_crx_set_buf_kb(int kb)
+{
+    g_buf_kb = kb < 32 ? 32 : kb > 256 ? 256 : kb;
+}
+
 struct fos_crx *fos_crx_open(const uint8_t *cmp1, int cmp1_len, unsigned data_off, unsigned data_len,
                              fos_crx_read_fn rd, void *ctx, int *w, int *h, const char **err)
 {
@@ -1066,7 +1068,7 @@ struct fos_crx *fos_crx_open(const uint8_t *cmp1, int cmp1_len, unsigned data_of
         }
     }
     /* the bands' read buffers: big ones, or where the camera hasn't the memory for 8 of them, the small ones */
-    for (c->bufsize = BUF_BIG; ; c->bufsize /= 2)
+    for (c->bufsize = (uint32_t)g_buf_kb * 1024; ; c->bufsize /= 2)
     {
         int n = ncols * 4, ok = 1;
         for (i = 0; i < n && ok; i++)

@@ -66,6 +66,7 @@
 #include "filmroll.h"
 #include "fos.h"
 #include "fos_dev.h"
+#include "fos_crx.h"
 
 #include <stdarg.h>
 
@@ -1510,18 +1511,20 @@ void fos_port_yield(void)
 static void dev_prio_read()
 {
     int size = 0, found = 0;
-    char num[16] = "";
+    char num[24] = "";
     char *t = (char *) read_entire_file(DEV_PRIO_FILE, &size);
     dev_prio = DEV_PRIO_DEFAULT;
     if (t)
     {
         found = size > 0;
-        memcpy(num, t, size < 15 ? (size > 0 ? size : 0) : 15);
+        memcpy(num, t, size < 23 ? (size > 0 ? size : 0) : 23);
         fio_free(t);
     }
     if (found)
     {
-        dev_prio = (int) strtol(num, 0, 0);
+        char *rest = 0;
+        dev_prio = (int) strtol(num, &rest, 0);
+        if (rest && *rest) fos_crx_set_buf_kb((int) strtol(rest, 0, 0));    /* "0x12 128": and the CR3 reads' size in KB */
         if (dev_prio != 0 && (dev_prio < 0x10 || dev_prio > 0x19)) dev_prio = DEV_PRIO_DEFAULT;
     }
     dbg("darkroom: develops in a task of priority %#x (%s)", dev_prio, found ? DEV_PRIO_FILE : "the default");

@@ -3502,11 +3502,14 @@ static int dev_step(struct fos_dev *d, int budget_ms)
                 if (!tables_ready()) return fail_mem(d, (int) sizeof(*tab));
                 d->f = fos_port_open(d->cr2, 0);
                 if (!d->f) return fail(d, "can't open the RAW file");
+                fos_port_log("dev: open: file opened");        /* where the camera froze in eosr.15/16: breadcrumbs */
                 {
                     uint8_t sig[12];
                     int cr3 = read_at(d, 0, sig, 12) && !memcmp(sig + 4, "ftyp", 4) && !memcmp(sig + 8, "crx ", 4);
                     if (cr3 ? parse_cr3(d) < 0 : (parse_tiff(d) < 0 || parse_ljpeg(d) < 0)) return -1;
+                    fos_port_log("dev: open: headers read");
                     if (setup_maps(d) < 0) return -1;
+                    fos_port_log("dev: open: maps made");
                 }
                 {
                     char msg[320];
