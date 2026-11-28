@@ -973,6 +973,11 @@ int fos_port_ms()
     return get_ms_clock();
 }
 
+int fos_port_us()
+{
+    return get_us_clock();
+}
+
 static void ui_overdrawn_check(int at_once);
 
 void fos_port_sleep(int ms)
@@ -1449,6 +1454,12 @@ static void bench_run(const char *what, int kind, uint32_t *w, int words)
             for (int i = 0; i < 2000; i++) { x = x * 1664525u + 1013904223u; __asm__ volatile ("" : "+r"(x)); }
         else if (kind == 1)
             for (int i = 0; i < 2000; i++) { int j = (i * 7) % words; w[j] += x; x += w[j]; }
+        /* (the loop above divides: by a variable, in software, on this processor, so what it measured was the divide.
+         * These two have none: 2000 reads, and 2000 read-modify-writes, over `words` words, a power of 2) */
+        else if (kind == 3)
+            for (int i = 0; i < 2000; i++) x += ((volatile uint32_t *) w)[i & (words - 1)];
+        else if (kind == 4)
+            for (int i = 0; i < 2000; i++) ((volatile uint32_t *) w)[i & (words - 1)] += x;
         else
             memcpy(w, w + words / 2, words * 2);
         int us = get_us_clock() - t0;
@@ -1550,6 +1561,13 @@ static void mem_bench()
     bench_run("4 KB loop, 2000 iterations a slice", 1, w, 1024);
     bench_run("64 KB loop, 2000 iterations a slice", 1, w, 16384);
     bench_run("memcpy of 32 KB a slice", 2, w, 16384);
+    /* is the data cache working? 2000 reads / read-modify-writes of a 4 KB and a 64 KB block, in the cached alias
+     * (the address malloc gave) and the uncached one: a cache hit is a few ns, a memory access ~100 */
+    bench_run("2000 reads of 4 KB, cached", 3, w, 1024);
+    bench_run("2000 reads of 64 KB, cached", 3, w, 16384);
+    bench_run("2000 reads of 4 KB, uncached", 3, (uint32_t *) UNCACHEABLE(w), 1024);
+    bench_run("2000 read-modify-writes of 4 KB, cached", 4, w, 1024);
+    bench_run("2000 read-modify-writes of 4 KB, uncached", 4, (uint32_t *) UNCACHEABLE(w), 1024);
     /* the same register loop in tasks of higher priority: which of them Canon's tasks no longer hold up */
     /* (not below 0x10: eosr.15 froze the camera at 0x0a, after 0x0e and 0x0c had run) */
     static const int prios[] = { 0x18, 0x16, 0x14, 0x12, 0x10 };

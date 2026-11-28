@@ -397,6 +397,7 @@ struct fos_dev
     float black_fixed;                  /* the black level the frame itself states (a CR3's), 0 if it doesn't */
     int crx_reads, crx_read_ms;         /* what the CR3 decoder asked of the card, for the log */
     int crx_buf;                        /* how much of the file each of its streams reads at a time */
+    long us_row, us_scatter;            /* what the CR3 rows took to decode, and to go into the print, in us (for the log) */
     int pre[3];                         /* the frame's white balance and white level, raw/16 -> 1/4096, << 14 */
     int mat[3][3];                      /* camera -> linear sRGB, 1/4096 */
     int mul[3];                         /* exposure and film balance, 1/4096 */
@@ -1827,8 +1828,12 @@ static void decode(struct fos_dev *d, long n)
         while (n > 0 && d->done < d->total)
         {
             if (d->sx != 0) { fail(d, "CR3 row out of step"); return; }
+            int u0 = fos_port_us();
             if (fos_crx_row(d->crx, d->crxrow) < 0) { fail(d, "can't decode this CR3 (damaged?)"); return; }
+            int u1 = fos_port_us();
             scatter(d, d->crxrow, d->raw_w);
+            d->us_row += u1 - u0;
+            d->us_scatter += fos_port_us() - u1;
             d->done += d->raw_w;
             n -= d->raw_w;
         }
@@ -3449,6 +3454,9 @@ static void log_times(struct fos_dev *d)
         snprintf(msg, sizeof(msg), "dev: frame %d: the CR3 decoder read the card %d times (%d KB at a time), %d ms of the read time above",
                  d->frame, d->crx_reads, d->crx_buf / 1024, d->crx_read_ms);
         fos_port_log(msg);
+        snprintf(msg, sizeof(msg), "dev: frame %d: of the decode, the CR3 rows took %ld ms (card reads in them: %d), into the print %ld ms",
+                 d->frame, d->us_row / 1000, d->crx_read_ms, d->us_scatter / 1000);
+        fos_port_log(msg);
     }
 }
 
@@ -3460,6 +3468,7 @@ static int dev_step(struct fos_dev *d, int budget_ms);
  * a moment, now and then, for the high priority's sake. */
 __attribute__((weak)) void fos_port_heavy(void (*fn)(void *), void *arg) { fn(arg); }
 __attribute__((weak)) void fos_port_yield(void) {}
+__attribute__((weak)) int fos_port_us(void) { return fos_port_ms() * 1000; }
 
 struct step_job { struct fos_dev *d; int budget_ms, p; };
 
