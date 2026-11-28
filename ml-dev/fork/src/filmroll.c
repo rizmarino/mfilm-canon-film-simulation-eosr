@@ -1470,7 +1470,7 @@ void *fos_port_alloc(int size);
  * it lets the others have the processor for 2 ms every 40 ms (fos_port_yield), so Canon's tasks, and ML's redraw,
  * are held up for 40 ms at most. The priority is DEV_PRIO_DEFAULT, or what ML/DARKROOM/PRIO.TXT says (a number,
  * 0x.. or decimal; 0 = the film OS task as before): to find the best by trying, without a build. */
-#define DEV_PRIO_DEFAULT 0x10
+#define DEV_PRIO_DEFAULT 0x12
 #define DEV_PRIO_FILE "ML/DARKROOM/PRIO.TXT"
 static int dev_prio = DEV_PRIO_DEFAULT;
 static struct semaphore *heavy_sem = 0;
@@ -1498,13 +1498,13 @@ static void run_at(int prio, void (*fn)(void *), void *arg)
 
 void fos_port_heavy(void (*fn)(void *), void *arg)
 {
-    if (dev_prio >= 8 && dev_prio < 0x1a && dev_busy) run_at(dev_prio, fn, arg);
+    if (dev_prio >= 0x10 && dev_prio < 0x1a && dev_busy) run_at(dev_prio, fn, arg);
     else fn(arg);
 }
 
 void fos_port_yield(void)
 {
-    if (dev_prio >= 8 && dev_prio < 0x1a) msleep(2);
+    if (dev_prio >= 0x10 && dev_prio < 0x1a) msleep(2);
 }
 
 static void dev_prio_read()
@@ -1522,7 +1522,7 @@ static void dev_prio_read()
     if (found)
     {
         dev_prio = (int) strtol(num, 0, 0);
-        if (dev_prio != 0 && (dev_prio < 8 || dev_prio > 0x19)) dev_prio = DEV_PRIO_DEFAULT;
+        if (dev_prio != 0 && (dev_prio < 0x10 || dev_prio > 0x19)) dev_prio = DEV_PRIO_DEFAULT;
     }
     dbg("darkroom: develops in a task of priority %#x (%s)", dev_prio, found ? DEV_PRIO_FILE : "the default");
 }
@@ -1548,9 +1548,10 @@ static void mem_bench()
     bench_run("64 KB loop, 2000 iterations a slice", 1, w, 16384);
     bench_run("memcpy of 32 KB a slice", 2, w, 16384);
     /* the same register loop in tasks of higher priority: which of them Canon's tasks no longer hold up */
-    static const int prios[] = { 0x18, 0x16, 0x14, 0x12, 0x10, 0x0e, 0x0c, 0x0a };
-    static char what[8][48];
-    for (int i = 0; i < 8; i++)
+    /* (not below 0x10: eosr.15 froze the camera at 0x0a, after 0x0e and 0x0c had run) */
+    static const int prios[] = { 0x18, 0x16, 0x14, 0x12, 0x10 };
+    static char what[5][48];
+    for (int i = 0; i < 5; i++)
     {
         snprintf(what[i], sizeof(what[i]), "register loop at priority %#x", prios[i]);
         run_at(prios[i], bench_task, what[i]);
