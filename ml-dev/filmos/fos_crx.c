@@ -34,7 +34,7 @@
 void *fos_port_alloc(int size);
 void fos_port_free(void *p);
 
-#define BUF_SIZE 4096           /* bitstream read buffer per (tile, plane); divisible by 4 */
+#define BUF_SIZE 32768          /* was 4096: on the camera 6,500+ small reads took ~2 min a frame (2026-11-28) */
 #define MAX_K 24                /* sanity limit of the Golomb parameter (valid streams use <= 16) */
 
 /* wrapping integer arithmetic: LibRaw relies on it, and it keeps garbage input free of UB */

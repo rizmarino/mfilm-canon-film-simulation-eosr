@@ -395,6 +395,7 @@ struct fos_dev
     struct fos_crx *crx;                /* a CR3 frame's decoder (parse_cr3); 0 for a CR2 */
     uint16_t *crxrow;                   /* its current raw row */
     float black_fixed;                  /* the black level the frame itself states (a CR3's), 0 if it doesn't */
+    int crx_reads, crx_read_ms;         /* what the CR3 decoder asked of the card, for the log */
     int pre[3];                         /* the frame's white balance and white level, raw/16 -> 1/4096, << 14 */
     int mat[3][3];                      /* camera -> linear sRGB, 1/4096 */
     int mul[3];                         /* exposure and film balance, 1/4096 */
@@ -878,7 +879,12 @@ static int parse_cr3(struct fos_dev *d)
 /* the decoder reads the file through this */
 static int crx_rd(void *ctx, unsigned off, void *buf, int n)
 {
-    return read_at((struct fos_dev *) ctx, off, buf, n) ? n : 0;
+    struct fos_dev *d = ctx;
+    int t = fos_port_ms();
+    int ok = read_at(d, off, buf, n);
+    d->crx_reads++;
+    d->crx_read_ms += fos_port_ms() - t;
+    return ok ? n : 0;
 }
 
 /* a Huffman table from its counts (the codes of each length) and its values
@@ -3426,6 +3432,12 @@ static void log_times(struct fos_dev *d)
              d->frame, t[ST_OPEN] + t[ST_DECODE], t[ST_KEY] + t[ST_EXPOSE] + t[ST_GLOW], t[ST_FINISH], t[ST_JPEG],
              t[ST_QUANT] + t[ST_DITHER], t[ST_BIG], d->big ? d->bw : 0, d->big ? d->bh : 0, t[ST_WRITE]);
     fos_port_log(msg);
+    if (d->crx_reads)
+    {
+        snprintf(msg, sizeof(msg), "dev: frame %d: the CR3 decoder read the card %d times, %d ms of the read time above",
+                 d->frame, d->crx_reads, d->crx_read_ms);
+        fos_port_log(msg);
+    }
 }
 
 static int dev_step(struct fos_dev *d, int budget_ms);
