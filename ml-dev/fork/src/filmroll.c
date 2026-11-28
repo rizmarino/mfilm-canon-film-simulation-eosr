@@ -1347,28 +1347,51 @@ int fos_port_remove(const char *path)
     return f ? -1 : 0;
 }
 
-/* How fast is each kind of memory the film OS can have? The CR3 decoder ran about 60 times slower on the camera
- * than on a PC (eosr.6: 45 s of a frame): 64 KB from each allocator, a read-modify-write pass over it 50 times,
- * once per start, in the log (address, microseconds; an address from 0x40000000 up is the uncached view). */
+/* Why is the film OS's computing about 60 times slower on the camera than on a PC (eosr.6: the CR3 decode took 45 s
+ * a frame, a 720 x 480 JPEG 0.6 s)? eosr.7's benchmark showed the memory is cached and as fast as malloc's. Now, once
+ * per start, in the log: a loop with no memory in it, a loop over 4 KB and over 64 KB, and memcpy (core code), each
+ * in 400 slices of ~2000 iterations. The fastest slice against the average tells whether the task is held up by
+ * others (fast minimum, slow average) or the processor / memory is slow all the time (every slice slow). */
+#define BENCH_SLICES 400
+static void bench_run(const char *what, int kind, uint32_t *w, int words)
+{
+    int min = 1 << 30, max = 0, total = 0, slow = 0, times[BENCH_SLICES];
+    uint32_t x = 12345;
+    for (int sl = 0; sl < BENCH_SLICES; sl++)
+    {
+        int t0 = get_us_clock();
+        if (kind == 0)
+            for (int i = 0; i < 2000; i++) { x = x * 1664525u + 1013904223u; __asm__ volatile ("" : "+r"(x)); }
+        else if (kind == 1)
+            for (int i = 0; i < 2000; i++) { int j = (i * 7) % words; w[j] += x; x += w[j]; }
+        else
+            memcpy(w, w + words / 2, words * 2);
+        int us = get_us_clock() - t0;
+        times[sl] = us;
+        total += us;
+        if (us < min) min = us;
+        if (us > max) max = us;
+    }
+    for (int sl = 0; sl < BENCH_SLICES; sl++) if (times[sl] > 2 * min + 2) slow++;
+    dbg("membench: %s: slice min %d us, avg %d us, max %d us, %d of %d slices over 2 x min (%d)", what, min, total / BENCH_SLICES,
+        max, slow, BENCH_SLICES, (int) (x & 1));
+}
+
+void *fos_port_alloc(int size);
 static void mem_bench()
 {
     static int done = 0;
     if (done) return;
     done = 1;
-    const int N = 64 * 1024;
-    for (int k = 0; k < 3; k++)
-    {
-        uint8_t *p = k == 0 ? tmp_malloc(N) : k == 1 ? malloc(N) : fio_malloc(N);
-        const char *name = k == 0 ? "tmp_malloc" : k == 1 ? "malloc" : "fio_malloc";
-        if (!p) { dbg("membench: %s %d KB failed", name, N / 1024); continue; }
-        uint32_t *w = (uint32_t *) p, sum = 0;
-        int t0 = get_us_clock();
-        for (int pass = 0; pass < 50; pass++)
-            for (int i = 0; i < N / 4; i++) { w[i] += i; sum += w[i]; }
-        int us = get_us_clock() - t0;
-        dbg("membench: %s at %x: %d us for 50 passes over 64 KB (%d)", name, (uint32_t) (uintptr_t) p, us, (int) (sum & 1));
-        if (k == 0) tmp_free(p); else if (k == 1) free(p); else fio_free(p);
-    }
+    uint32_t *w = tmp_malloc(64 * 1024);
+    dbg("membench: module code at %x (fos_port_alloc), block at %x", (uint32_t) (uintptr_t) fos_port_alloc, (uint32_t) (uintptr_t) w);
+    if (!w) return;
+    memset(w, 1, 64 * 1024);
+    bench_run("register loop, 2000 iterations a slice", 0, w, 16384);
+    bench_run("4 KB loop, 2000 iterations a slice", 1, w, 1024);
+    bench_run("64 KB loop, 2000 iterations a slice", 1, w, 16384);
+    bench_run("memcpy of 32 KB a slice", 2, w, 16384);
+    tmp_free(w);
 }
 
 void *fos_port_alloc(int size)
