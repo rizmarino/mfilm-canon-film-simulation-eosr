@@ -1502,6 +1502,12 @@ static __attribute__((noinline)) void pairs(struct fos_dev *d, uint16_t *out, in
 
 /* the next count samples of the lossless JPEG into out[0..count-1];
  * out[-clrs..-1] hold the ones before */
+/* The per-sample work of decoding (unpack to decode) at -O2: the module is built -Os, and on the camera, where the
+ * processor is ~25 times slower than a PC's, a frame spends most of its time here. */
+#ifdef __ARM__
+#pragma GCC push_options
+#pragma GCC optimize("O2")
+#endif
 static __attribute__((noinline)) void unpack(struct fos_dev *d, uint16_t *out, int count)
 {
     const int clrs = d->clrs, wide = d->wide;
@@ -1847,6 +1853,10 @@ static void decode(struct fos_dev *d, long n)
         n -= k;
     }
 }
+
+#ifdef __ARM__
+#pragma GCC pop_options
+#endif
 
 /* ---- finishing */
 

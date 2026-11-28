@@ -220,6 +220,16 @@ int fos_lab_dcim_dir(char *buf, int size, int roll, int film, const char *when)
         if (make_tagged(buf, roll, film) && dir_exists(buf)) { result = 0; break; }
         k = DAY_LONG - 1;               /* no long names on this card */
     }
+    /* a folder this made or found stays in the list that later runs fall back on: the R can't list DCIM again after
+     * the first run of a boot, and without it the next frame of the roll (or a second roll of the film that day) found
+     * no folder, made none, and developed its frames for nothing (eosr.14: 2 frames, 84 s) */
+    if (result == 0 && !in_dcim(&last, buf))
+    {
+        const char *base = strrchr(buf, '/');
+        base = base ? base + 1 : buf;
+        if (last.n < DCIM_NAMES && strlen(base) < sizeof(last.name[0])) strcpy(last.name[last.n++], base);
+        have_last = 1;
+    }
     fos_port_free(have);
     return result;
 }

@@ -1470,7 +1470,7 @@ void *fos_port_alloc(int size);
  * it lets the others have the processor for 2 ms every 40 ms (fos_port_yield), so Canon's tasks, and ML's redraw,
  * are held up for 40 ms at most. The priority is DEV_PRIO_DEFAULT, or what ML/DARKROOM/PRIO.TXT says (a number,
  * 0x.. or decimal; 0 = the film OS task as before): to find the best by trying, without a build. */
-#define DEV_PRIO_DEFAULT 0x14
+#define DEV_PRIO_DEFAULT 0x10
 #define DEV_PRIO_FILE "ML/DARKROOM/PRIO.TXT"
 static int dev_prio = DEV_PRIO_DEFAULT;
 static struct semaphore *heavy_sem = 0;
@@ -1548,9 +1548,9 @@ static void mem_bench()
     bench_run("64 KB loop, 2000 iterations a slice", 1, w, 16384);
     bench_run("memcpy of 32 KB a slice", 2, w, 16384);
     /* the same register loop in tasks of higher priority: which of them Canon's tasks no longer hold up */
-    static const int prios[] = { 0x18, 0x16, 0x14, 0x12, 0x10 };
-    static char what[5][48];
-    for (int i = 0; i < 5; i++)
+    static const int prios[] = { 0x18, 0x16, 0x14, 0x12, 0x10, 0x0e, 0x0c, 0x0a };
+    static char what[8][48];
+    for (int i = 0; i < 8; i++)
     {
         snprintf(what[i], sizeof(what[i]), "register loop at priority %#x", prios[i]);
         run_at(prios[i], bench_task, what[i]);
@@ -2585,6 +2585,7 @@ static void filmroll_task()
     load_fonts();
     load_films();
     dbg("read: %s", card_buffer() ? "card buffer ready" : "no card buffer: the darkroom can't read the card");
+    if (bounce) dbg("read: card buffer %d KB", bounce_size / 1024);
     screen_dim_recover();
     startup_task();
     film_capture_check();
