@@ -1471,7 +1471,7 @@ void *fos_port_alloc(int size);
  * it lets the others have the processor for 2 ms every 40 ms (fos_port_yield), so Canon's tasks, and ML's redraw,
  * are held up for 40 ms at most. The priority is DEV_PRIO_DEFAULT, or what ML/DARKROOM/PRIO.TXT says (a number,
  * 0x.. or decimal; 0 = the film OS task as before): to find the best by trying, without a build. */
-#define DEV_PRIO_DEFAULT 0x12
+#define DEV_PRIO_DEFAULT 0x14
 #define DEV_PRIO_FILE "ML/DARKROOM/PRIO.TXT"
 static int dev_prio = DEV_PRIO_DEFAULT;
 static struct semaphore *heavy_sem = 0;

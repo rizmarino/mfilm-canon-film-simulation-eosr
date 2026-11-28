@@ -3545,6 +3545,18 @@ static int dev_step(struct fos_dev *d, int budget_ms)
                     return fail(d, "no colour table for this film on the card");
                 }
                 decode(d, 1 << 14);
+                {
+                    /* a line every 5 s: where a freeze on the camera came (eosr.17), and how fast it went */
+                    static int t_plog;
+                    int t = fos_port_ms();
+                    if (t - t_plog >= 5000)
+                    {
+                        char pm[64];
+                        snprintf(pm, sizeof(pm), "dev: decoding %d%%", (int) (d->done * 100 / d->total));
+                        fos_port_log(pm);
+                        t_plog = t;
+                    }
+                }
                 if (d->done >= d->total)
                 {
                     fos_port_close(d->f);
