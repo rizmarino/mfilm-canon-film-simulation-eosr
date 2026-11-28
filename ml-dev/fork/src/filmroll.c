@@ -85,6 +85,11 @@
 #define lens_set_color_tone  picstyle_set_current_color_tone
 extern void bmp_set_palette_argb(const uint32_t *pal);
 #define FOS_VRAM() bmp_vram()
+/* ML's redraw task converts the indexed layer to the screen only when asked (bmp_printf and friends ask;
+ * a plain write into bmp_vram() doesn't): without this the screen showed half-drawn pages, with live
+ * view through the parts still cleared (0.2.4-eosr.1, camera 2026-11-28) */
+extern uint32_t ml_refresh_display_needed;
+#define FOS_PUSH() (ml_refresh_display_needed = 1)
 #define FOS_RAW_EXT "CR3"
 #ifndef AE_VALUE
 #define FOS_NO_METER 1
@@ -93,6 +98,7 @@ static int fos_no_ae_value() { return 0; }
 #endif
 #else
 #define FOS_VRAM() bmp_vram_real()
+#define FOS_PUSH() ((void) 0)
 #define FOS_RAW_EXT "CR2"
 #endif
 
@@ -1118,6 +1124,7 @@ void fos_port_present(const uint8_t *rows, int pitch, int y0, int y1)
         memcpy(vram + y * BMPPITCH, rows + (y - y0) * pitch, FOS_W);
         shown_sum[y] = row_sum(vram + y * BMPPITCH);
     }
+    FOS_PUSH();
 }
 
 void fos_port_palette()
@@ -1732,6 +1739,7 @@ static int hud_put(const struct fos_hud *h, int plate, int all, int only_stale)
 #if FOS_LV_ONLY
     (void) plate; (void) all; (void) only_stale;
     fos_hud_draw(vram, BMPPITCH, h, &hud_pal);
+    FOS_PUSH();
     return -1;
 #else
     static int no_band = 0;
@@ -1863,6 +1871,7 @@ static void hud_clear()
     uint8_t *vram = bmp_vram();
     if (vram)
         fos_hud_clear(vram, BMPPITCH, COERCE(hud_style, 0, FOS_HUD_STYLES - 1), &hud_pal);
+    FOS_PUSH();
     hud_all_stale();
 }
 
