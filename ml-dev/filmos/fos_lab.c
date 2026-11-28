@@ -317,14 +317,36 @@ static void read_log(const char *path, const struct log_reader *r)
 }
 
 /* every ROLL_nnn.TXT on the card: fn(ctx, card, folder, file name, roll number) */
-struct each_log { void (*fn)(void *ctx, const char *card, const char *folder, const char *name, int number); void *ctx; const char *card; const char *folder; };
+/* Roll logs seen by a listing that worked. After a darkroom run on the EOS R the camera's listing of B:/DCIM comes
+ * back short or not at all (eosr.5-11 logs: only 1 of 7 roll logs, then "can't list B:/DCIM/"), while the files
+ * themselves are still there. So a pass that doesn't see a log it has seen before is given it from here. */
+#define LOG_CACHE 32
+static struct { char card[4], folder[24], name[16]; int number; } log_cache[LOG_CACHE];
+static int n_log_cache;
+
+struct each_log { void (*fn)(void *ctx, const char *card, const char *folder, const char *name, int number); void *ctx; const char *card; const char *folder; unsigned *seen; };
 
 static int log_entry(void *ctx, const char *name, int is_dir)
 {
     struct each_log *e = ctx;
     if (!is_dir && !strncmp(name, "ROLL_", 5) && strlen(name) == 12
         && (!strcmp(name + 8, ".TXT") || !strcmp(name + 8, ".txt")))
-        e->fn(e->ctx, e->card, e->folder, name, atoi(name + 5));
+    {
+        int number = atoi(name + 5), k;
+        for (k = 0; k < n_log_cache; k++)
+            if (log_cache[k].number == number && !strncmp(log_cache[k].card, e->card, 3) && !strcmp(log_cache[k].folder, e->folder))
+                break;
+        if (k == n_log_cache && k < LOG_CACHE && strlen(e->folder) < sizeof(log_cache[0].folder))
+        {
+            snprintf(log_cache[k].card, sizeof(log_cache[k].card), "%s", e->card);
+            snprintf(log_cache[k].folder, sizeof(log_cache[k].folder), "%s", e->folder);
+            snprintf(log_cache[k].name, sizeof(log_cache[k].name), "%s", name);
+            log_cache[k].number = number;
+            n_log_cache++;
+        }
+        if (k < LOG_CACHE && e->seen) *e->seen |= 1u << k;
+        e->fn(e->ctx, e->card, e->folder, name, number);
+    }
     return 1;
 }
 
@@ -346,15 +368,25 @@ static void each_log(void (*fn)(void *, const char *, const char *, const char *
     const char *primary = fos_port_card();
     char dir[64];
     snprintf(dir, sizeof(dir), "%sDCIM", primary);
-    struct each_log e = { fn, ctx, primary, 0 };
+    unsigned seen = 0;
+    struct each_log e = { fn, ctx, primary, 0, &seen };
     fos_port_list(dir, folder_entry, &e);
+    /* what the listing missed */
+    for (int k = 0; k < n_log_cache; k++)
+        if (!(seen & (1u << k)) && !strncmp(log_cache[k].card, primary, 3))
+        {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "lab: the listing left out %s%s/%s: taken from the first one", primary, log_cache[k].folder, log_cache[k].name);
+            fos_port_log(msg);
+            fn(ctx, primary, log_cache[k].folder, log_cache[k].name, log_cache[k].number);
+        }
 
     /* On dual-card cameras, scan the alternate card's DCIM as well */
     const char *alt = other_card(primary);
     if (alt)
     {
         snprintf(dir, sizeof(dir), "%sDCIM", alt);
-        struct each_log e_alt = { fn, ctx, alt, 0 };
+        struct each_log e_alt = { fn, ctx, alt, 0, 0 };
         fos_port_list(dir, folder_entry, &e_alt);
     }
 }

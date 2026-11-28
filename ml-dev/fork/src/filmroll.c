@@ -1290,7 +1290,36 @@ static int no_such_drive(const char *path)
 #endif
 }
 
-static int list_calls, list_fails;
+static int list_calls, list_fails, probes;
+
+/* B:/DCIM, or B:/DCIM/100EOS_R, can't be listed although it is there. What still works, and does it come back? */
+static void probe_dcim(const char *path)
+{
+    if (probes++ >= 3) return;
+    struct fio_file file;
+    static const char *other[] = { "B:/DCIM", "B:/DCIM/*", "B:/DCIM/100EOS_R/ROLL_001.TXT", "B:/ML/", "B:/" };
+    for (int i = 0; i < 5; i++)
+    {
+        struct fio_dirent *d = FIO_FindFirstEx(other[i], &file);
+        int ok = !IS_ERROR(d);
+        if (ok) FIO_FindClose(d);
+        dbg("probe: list %s: %s", other[i], ok ? "works" : "fails");
+    }
+    FILE *f = FIO_OpenFile("B:/DCIM/100EOS_R/ROLL_001.TXT", O_RDONLY | O_SYNC);
+    char head[8] = "";
+    int got = f ? FIO_ReadFile(f, head, 6) : -1;
+    if (f) FIO_CloseFile(f);
+    dbg("probe: open ROLL_001.TXT: %s, read %d (%.6s), size %d", f ? "works" : "fails", got, head, (int) FIO_GetFileSize_direct("B:/DCIM/100EOS_R/ROLL_001.TXT"));
+    for (int wait = 1; wait <= 3; wait++)
+    {
+        msleep(wait == 1 ? 500 : wait == 2 ? 2000 : 5000);
+        struct fio_dirent *d = FIO_FindFirstEx(path, &file);
+        int ok = !IS_ERROR(d);
+        if (ok) FIO_FindClose(d);
+        dbg("probe: %s again after %d ms: %s", path, wait == 1 ? 500 : wait == 2 ? 2500 : 7500, ok ? "works" : "fails");
+        if (ok) break;
+    }
+}
 
 int fos_port_list(const char *dir, int (*fn)(void *ctx, const char *name, int is_dir), void *ctx)
 {
@@ -1305,6 +1334,7 @@ int fos_port_list(const char *dir, int (*fn)(void *ctx, const char *name, int is
     {
         list_fails++;
         dbg("list: can't list %s (listing %d, %d failed so far)", path, list_calls, list_fails);
+        if (!strcmp(path, "B:/DCIM/") || !strcmp(path, "B:/DCIM/100EOS_R/")) probe_dcim(path);
         return -1;
     }
     int n = 0;
