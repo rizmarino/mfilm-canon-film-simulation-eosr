@@ -19,6 +19,7 @@
 # The cameras are the folders under platform/ in magiclantern_simplified; the
 # ones M-Film knows are listed in CAMERAS (ml-dev/cameras.txt).
 set -euo pipefail
+export LC_ALL=C     # sort and comm must agree on the order (the symbol checks below)
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="${ML_SRC:-$HOME/ml/magiclantern_simplified}"
@@ -105,7 +106,7 @@ fi
 # where someone has found it on the camera (cameras.txt): on the EOS M,
 # 727072 bytes is the largest build known to start (2026-10).
 LIMIT=$(awk -v p="$PLAT" '$1 == p { print $3 }' "$HERE/cameras.txt")
-RESTART=$(sed -n 's/^RESTARTSTART *= *//p' Makefile)
+RESTART=$(sed -n 's/^RESTARTSTART *= *\([^ #]*\).*/\1/p' Makefile)   # the R's line carries a comment
 BSS_END=0x$(arm-none-eabi-nm build/magiclantern | awk '$3 == "_bss_end" { print $1 }')
 USED=$((BSS_END - RESTART))
 if [ -n "$LIMIT" ] && [ "$LIMIT" != "-" ]; then

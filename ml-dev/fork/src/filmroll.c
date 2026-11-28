@@ -69,6 +69,33 @@
 
 #include <stdarg.h>
 
+#ifdef CONFIG_R
+/* The EOS R (DIGIC 8) runs a newer Magic Lantern than the base the other cameras build on
+ * (riz's magiclantern-eosr):
+ *  - the picture-style setters are picstyle_set_current_* there (they check the property's size
+ *    and the value's range, and change the selected style, as lens_set_* did);
+ *  - its ML layer is RGBA: the film OS's colours go into ML's indexed -> RGBA table
+ *    (bmp_set_palette_argb), not into DIGIC 4/5 palette registers, which the R doesn't have;
+ *  - bmp_vram_real() is a Canon buffer ML never shows: the film OS draws into bmp_vram();
+ *  - no meter reading is known yet (no AE_VALUE): the HUD's needle stays off;
+ *  - its RAWs are CR3, and Image quality is encoded as on the other DIGIC 8 bodies (lens.c). */
+#define lens_set_contrast    picstyle_set_current_contrast
+#define lens_set_sharpness   picstyle_set_current_sharpness
+#define lens_set_saturation  picstyle_set_current_saturation
+#define lens_set_color_tone  picstyle_set_current_color_tone
+extern void bmp_set_palette_argb(const uint32_t *pal);
+#define FOS_VRAM() bmp_vram()
+#define FOS_RAW_EXT "CR3"
+#ifndef AE_VALUE
+#define FOS_NO_METER 1
+static int fos_no_ae_value() { return 0; }
+#define get_ae_value() fos_no_ae_value()
+#endif
+#else
+#define FOS_VRAM() bmp_vram_real()
+#define FOS_RAW_EXT "CR2"
+#endif
+
 extern int ml_started;
 extern void set_backlight_level(int level);
 extern void CancelDateTimer();
@@ -157,7 +184,7 @@ static void dbg(const char *fmt, ...)
  * On the EOS M that is LiveView; a DSLR (100D, 650D, 700D ...) is mostly
  * shot through its optical viewfinder, so there it is also Canon's shooting
  * screen with LiveView off. */
-#if defined(CONFIG_EOSM) || defined(CONFIG_EOSM2)
+#if defined(CONFIG_EOSM) || defined(CONFIG_EOSM2) || defined(CONFIG_R)
 #define FOS_LV_ONLY 1
 #else
 #define FOS_LV_ONLY 0
@@ -407,7 +434,11 @@ static void expsim_step()
  * darkroom can develop it; a JPEG, mRAW or sRAW alone it can't */
 static int saves_raw()
 {
+#ifdef CONFIG_R
+    return (pic_quality & 0x600) != 0;                          /* RAW or C-RAW (DIGIC 8 encoding, lens.c) */
+#else
     return (pic_quality & 0x60000) && !(pic_quality & 0xF);     /* raw bits, raw size 0 */
+#endif
 }
 
 /* Film is shot blind: the darkroom develops the RAWs, and there is no
@@ -527,7 +558,7 @@ static void record_frame(int file_number)
     char line[112];
     format_now(when, sizeof(when));
     fos_format_fstop(aperture, sizeof(aperture), current_fstop());
-    snprintf(line, sizeof(line), "%d  %s%04d.CR2  %s  f/%s\n",
+    snprintf(line, sizeof(line), "%d  %s%04d." FOS_RAW_EXT "  %s  f/%s\n",
              frames_shot, get_file_prefix(), file_number, when, aperture);
     log_append(line);
 
@@ -644,6 +675,39 @@ static uint32_t palette_probe = 0;
 static int photo_mode = 0, photo_n = 0, photo_k = 256;
 static uint8_t photo_pal[FOS_PRINT_COLOURS][3];
 
+#ifdef CONFIG_R
+static uint32_t r_pal[256];             /* ARGB, read by ML's redraw task while it is set */
+
+static void palette_ours()
+{
+    if (!DISPLAY_IS_ON) return;
+    /* the same colours as the other cameras get, Screen colour settings included: made as
+     * Y/Cb/Cr with white at 255, then back to RGB (fos_screen_rgb) */
+    r_pal[0] = 0;                       /* transparent, as ML's COLOR_EMPTY */
+    for (int i = 1; i < 255; i++)
+    {
+        uint32_t yuv;
+        if (!photo_mode)
+            yuv = fos_screen_yuv(i, 255, scr_std, scr_sat, scr_warm, scr_bright);
+        else
+        {
+            const uint8_t *c = i <= photo_n ? photo_pal[i - 1] :
+                               i >= FOS_FIXED_BASE && i < FOS_FIXED_BASE + FOS_FIXED_N ? fos_fixed_rgb[i - FOS_FIXED_BASE] : 0;
+            uint32_t rgb = c ? (uint32_t) (c[0] * photo_k >> 8) << 16 | (uint32_t) (c[1] * photo_k >> 8) << 8 | (uint32_t) (c[2] * photo_k >> 8) : 0;
+            yuv = fos_screen_yuv_rgb(rgb, 255, scr_std, scr_sat, scr_warm, scr_bright);
+        }
+        r_pal[i] = 0xFF000000 | fos_screen_rgb(yuv, 255);
+    }
+    r_pal[255] = 0xFF000000;
+    palette_probe = r_pal[PALETTE_PROBE];
+    bmp_set_palette_argb(r_pal);
+}
+
+static void palette_canon()
+{
+    bmp_set_palette_argb(0);            /* ML's own colours back (the HUD draws with them) */
+}
+#else
 static void palette_ours()
 {
     if (!DISPLAY_IS_ON) return;
@@ -680,6 +744,7 @@ static void palette_canon()
         EngDrvOut(LCD_Palette[3 * i + 0x300], LCD_Palette[3 * i + 2]);
     }
 }
+#endif
 
 /* Canon letting go of the hold on its screen (WINSYS_BMP_DIRTY_BIT_NEG):
  * taken again, so it doesn't draw over ours (#64). Unless it keeps
@@ -882,12 +947,14 @@ void fos_port_sleep(int ms)
         idle_wakeup_reset_counters(-10);
         last_wake = now;
     }
+#ifndef CONFIG_R
     uint32_t probe = shamem_read(LCD_Palette[3 * PALETTE_PROBE]);
     if ((probe && probe != palette_probe) || now - ui_last_palette > 1000)
     {
         palette_ours();
         ui_last_palette = now;
     }
+#endif
     /* Canon can let go of the hold on its screen by itself (a dialog of its
      * own changing under us): take it again, and look for what it drew now;
      * not on a camera that never keeps it (#73, hold_again) */
@@ -1020,9 +1087,9 @@ static void ui_overdrawn_check(int at_once)
     int now = get_ms_clock();
     if (now - last < 50 && !at_once) return;
     last = now;
-    uint8_t *vram = bmp_vram_real();
+    uint8_t *vram = FOS_VRAM();
     if (!vram || !DISPLAY_IS_ON) return;
-    int y0, y1;
+    int y0 = 0, y1 = 0;
     if (vram_moved(vram))
     {
         /* all of ours into the buffer now in front; not again within 300 ms,
@@ -1041,7 +1108,7 @@ static void ui_overdrawn_check(int at_once)
 
 void fos_port_present(const uint8_t *rows, int pitch, int y0, int y1)
 {
-    uint8_t *vram = bmp_vram_real();
+    uint8_t *vram = FOS_VRAM();
     if (!vram || !DISPLAY_IS_ON)
         return;
     y0 = COERCE(y0, 0, FOS_H);
@@ -1057,15 +1124,20 @@ void fos_port_palette()
 {
     /* once: Canon's own entries, to check the colour conversion against */
     static int logged = 0;
+#ifdef CONFIG_R
+    logged = 1;                         /* no palette registers to log */
+#endif
     if (!logged && debug_log)
     {
         logged = 1;
+#ifndef CONFIG_R
         dbg("canon palette 1-7: %08x %08x %08x %08x %08x %08x %08x",
             LCD_Palette[3 * 1 + 2], LCD_Palette[3 * 2 + 2], LCD_Palette[3 * 3 + 2], LCD_Palette[3 * 4 + 2],
             LCD_Palette[3 * 5 + 2], LCD_Palette[3 * 6 + 2], LCD_Palette[3 * 7 + 2]);
         dbg("canon palette 8-15: %08x %08x %08x %08x %08x %08x %08x %08x",
             LCD_Palette[3 * 8 + 2], LCD_Palette[3 * 9 + 2], LCD_Palette[3 * 10 + 2], LCD_Palette[3 * 11 + 2],
             LCD_Palette[3 * 12 + 2], LCD_Palette[3 * 13 + 2], LCD_Palette[3 * 14 + 2], LCD_Palette[3 * 15 + 2]);
+#endif
     }
     photo_mode = 0;
     palette_ours();
@@ -1741,7 +1813,7 @@ static int plate_overdrawn()
      * the same rows again, count them twice and read the screen twice */
     if (!plate_on_screen || hud_dirty || hud_stale) return 0;
     uint8_t *vram = bmp_vram();
-    int y0, y1;
+    int y0 = 0, y1 = 0;
     if (!vram || !overdrawn(&check, vram, stale, &y0, &y1)) return 0;
     if (stale) hud_stale = 1;
     else hud_dirty = 1;                             /* drawn straight onto the screen: all of it again */
@@ -1760,7 +1832,11 @@ static void hud_draw(int lit, int blink, int plate, int all, int only_stale)
     if (lit)
     {
         int ev8 = get_ae_value();               /* meter reading, 1/8 EV, + = too bright */
+#ifdef FOS_NO_METER
+        h.meter = 0;
+#else
         h.meter = 1;
+#endif
         h.want = h.fstop + (ev8 * 3 + (ev8 >= 0 ? 4 : -4)) / 8;
     }
     shutter_led(h.shutter, sizeof(h.shutter));
@@ -2243,7 +2319,8 @@ static void filmroll_task()
 {
     while (!ml_started)
         msleep(100);
-    dbg("main: started");
+    dbg("main: started; memory free: malloc %d KB, AllocateMemory %d KB",
+        GetFreeMemForMalloc() / 1024, GetFreeMemForAllocateMemory() / 1024);
 
     load_fonts();
     load_films();

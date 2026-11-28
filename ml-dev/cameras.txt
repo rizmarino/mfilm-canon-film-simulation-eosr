@@ -45,7 +45,7 @@ EOSM2.103     testing   605952      Canon EOS M2 | New, on a port of Magic Lante
 M50.110       no        -           Canon EOS M50
 # M6: Magic Lantern has no platform/M6.* folder (its dev branch has M6II.111, the M6 Mark II), so no firmware is named (#151)
 M6.-          no        -           Canon EOS M6 (Magic Lantern has no port for it yet)
-R.180         no        -           Canon EOS R
+R.180         testing   -           Canon EOS R | Port in progress on riz's magiclantern-eosr (a newer ML than the base): no in-camera darkroom yet (the R writes CR3), no meter needle yet.
 RP.160        no        -           Canon EOS RP
 R5.152        no        -           Canon EOS R5
 R6.150        no        -           Canon EOS R6
