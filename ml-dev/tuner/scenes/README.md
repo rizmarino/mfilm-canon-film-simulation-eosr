@@ -22,7 +22,7 @@ read from `out/`):
 F=..            # ml-dev/filmos
 T=../../tuner/scenes
 gcc -O2 -std=gnu99 -I$F -o out/scenedump $T/scenedump.c port_files.c films.c \
-    $F/fos_print.c $F/fos_looks.c $F/fos_film.c $F/fos_gfx.c $F/fos_jpeg.c -lm
+    $F/fos_print.c $F/fos_looks.c $F/fos_film.c $F/fos_gfx.c $F/fos_jpeg.c $F/fos_crx.c -lm
 ./out/scenedump photo.CR2 out/photo_s.u16 out/photo_m.u16 1
 python3 $T/packscene.py out/photo_s.u16 720 480 out/photo.png
 python3 $T/packscene.py out/photo_m.u16 1728 1152 out/photo-m.png

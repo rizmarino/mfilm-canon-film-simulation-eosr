@@ -586,7 +586,9 @@ int fos_lab_frames(int roll, struct fos_lab_frame *frames, int max)
         /* shot with Image quality set to a JPEG one: Canon's .JPG of the
          * same name is there instead, and the darkroom can say so */
         char *ext = strrchr(frames[i].cr2, '.');
-        if (!ext || strcmp(ext, ".CR2")) continue;
+        if (!ext || (strcmp(ext, ".CR2") && strcmp(ext, ".CR3"))) continue;
+        char raw_ext[4];                    /* .CR2, or an EOS R's .CR3 */
+        memcpy(raw_ext, ext, 4);
         memcpy(ext, ".JPG", 4);
         f = open_frame_file(frames[i].cr2);
         if (f)
@@ -594,7 +596,7 @@ int fos_lab_frames(int roll, struct fos_lab_frame *frames, int max)
             fos_port_close(f);
             frames[i].jpeg = 1;         /* cr2 names the JPEG now */
         }
-        else memcpy(ext, ".CR2", 4);
+        else memcpy(ext, raw_ext, 4);
     }
     /* a file that isn't there by any name is called by the roll's other
      * names, as the camera would have named it: _MG_0012.CR2 in Adobe RGB,

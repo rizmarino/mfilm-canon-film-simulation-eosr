@@ -146,7 +146,7 @@ if [ -n "$MODULE" ]; then
        "$HERE"/filmos/fos*.{c,h} "$SRC"/src/fos_version.h "$MOD/"
     sed -i 's/\r$//' "$MOD"/*.c "$MOD"/*.h
     OBJS="filmroll.o fos_gfx.o fos_film.o fos_ui.o fos_shelf.o fos_pages.o fos_hud.o fos_print.o"
-    if [ -n "$NODARK" ]; then OBJS="$OBJS fos_nodark.o"; else OBJS="$OBJS fos_dark.o fos_dev.o fos_lab.o fos_looks.o fos_jpeg.o"; fi
+    if [ -n "$NODARK" ]; then OBJS="$OBJS fos_nodark.o"; else OBJS="$OBJS fos_dark.o fos_dev.o fos_lab.o fos_looks.o fos_jpeg.o fos_crx.o"; fi
     make -C "$MOD" FILMOS_PLATFORM="$PLAT" FILMOS_OBJS="$OBJS" FATAL_WARNINGS=y >> "$LOG" 2>&1 || { tail -40 "$LOG"; echo "the film OS module didn't build, see $LOG"; exit 1; }
     # Only the module's entry points stay global: the loader refuses a module that defines a name
     # autoexec.bin already has (libgcc's helpers, pulled in with __powisf2).
@@ -212,7 +212,7 @@ python3 "$F/tools/genqr.py" "$HERE/donate.txt" "$OUT/ML/data/FOSQR.BIN"
 # (films/getluts.py fetches the Film-Luts ones; your own go in films/luts/)
 [ -d "$HERE/films/luts/filmluts" ] || python3 "$HERE/films/getluts.py"
 gcc -O2 -std=gnu99 -DFOS_DEV_TEST -I"$F" -o "$HOME/ml/devtest" "$F"/sim/devtest.c "$F"/sim/port_files.c \
-    "$F"/sim/films.c "$F"/fos_dev.c "$F"/fos_print.c "$F"/fos_looks.c "$F"/fos_film.c "$F"/fos_gfx.c "$F"/fos_jpeg.c -lm
+    "$F"/sim/films.c "$F"/fos_dev.c "$F"/fos_print.c "$F"/fos_looks.c "$F"/fos_film.c "$F"/fos_gfx.c "$F"/fos_jpeg.c "$F"/fos_crx.c -lm
 # devtest runs inside the card's ML/ with short paths: the darkroom keeps its
 # paths in 128 bytes, as on the camera, and with the full ones of a checkout
 # deep in the disk the tables and samples went somewhere else without a word

@@ -50,6 +50,9 @@ BODIES = {
     '650D':  (13645, 'EOSM'),
     '700D':  (15360, 'EOSM'),
     'EOSM':  (13600, 'EOSM'),
+    # the R's white is per frame (its CR3 says it, and it moves with ISO: 13135 at base, 12735 higher); this is
+    # the base one, for a frame that doesn't say. LibRaw's matrix for the R.
+    'R':     (13135, 'R'),
 }
 
 # the sensor's colours, in ten-thousandths, from LibRaw's colordata.cpp, once
@@ -67,6 +70,7 @@ MATRICES = {
     '1100D': (6444, -904, -893, -4563, 12308, 2535, -903, 2016, 6728),
     '1300D': (6939, -1016, -866, -4428, 12473, 2177, -1175, 2178, 6162),
     'EOSM':  (6602, -841, -939, -4472, 12458, 2247, -975, 2039, 6148),
+    'R':     (8293, -1789, -1094, -5025, 12925, 2327, -1199, 2769, 6108),
 }
 
 # the body its build falls to when no camera is configured: no CONFIG_ of its
