@@ -155,6 +155,29 @@ static void day_dir(char *buf, int size, const char *card, int k, int m, int d, 
              short_name ? "" : film_name, suffix);
 }
 
+/* The folders in DCIM, listed once. Asking after each candidate name one by one (35 names a roll) put 35 failing
+ * FindFirst calls on the camera for every new roll, and by the second darkroom run of a boot the EOS R could no
+ * longer list B:/DCIM at all (eosr.10 log: it broke after ~68 failed listings; roll 005..007 came out with 0
+ * frames, and the failed lookups made ML again, eleven times, in the card's root). */
+#define DCIM_NAMES 96
+struct dcim_names { char name[DCIM_NAMES][24]; int n; };
+
+static int dcim_name(void *ctx, const char *name, int is_dir)
+{
+    struct dcim_names *d = ctx;
+    if (is_dir && d->n < DCIM_NAMES && strlen(name) < sizeof(d->name[0])) strcpy(d->name[d->n++], name);
+    return 1;
+}
+
+static int in_dcim(const struct dcim_names *d, const char *path)    /* path: B:/DCIM/Name */
+{
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    for (int i = 0; i < d->n; i++)
+        if (!strcmp(d->name[i], base)) return 1;
+    return 0;
+}
+
 int fos_lab_dcim_dir(char *buf, int size, int roll, int film, const char *when)
 {
     const char *card = roll_card(roll);
@@ -162,24 +185,36 @@ int fos_lab_dcim_dir(char *buf, int size, int roll, int film, const char *when)
     if (m < 1 || m > 12 || d < 1 || d > 31) return -1;
     film = fos_clamp(film, 0, fos_nfilms - 1);
     const char *film_name = fos_films[film].shortname ? fos_films[film].shortname : fos_films[film].key;
+    struct dcim_names *have = fos_port_alloc((int) sizeof(*have));
+    if (!have) return -1;
+    have->n = 0;
+    char dcim[64];
+    snprintf(dcim, sizeof(dcim), "%sDCIM", card);
+    fos_port_list(dcim, dcim_name, have);
+    int result = -1;
     /* developed before: its folder, long or short (so a card without long
      * names doesn't get the long one tried again each time), whichever of
      * the day's names it has: another roll deleted since leaves a gap */
-    for (int k = 0; k < DAY_NAMES; k++)
+    for (int k = 0; k < DAY_NAMES && result < 0; k++)
     {
         day_dir(buf, size, card, k, m, d, film_name);
-        if (dir_exists(buf) && tagged(buf, roll)) return 0;
+        if (in_dcim(have, buf) && tagged(buf, roll)) result = 0;
     }
     /* else the first free name */
-    for (int k = 0; k < DAY_NAMES; k++)
+    for (int k = 0; k < DAY_NAMES && result < 0; k++)
     {
         day_dir(buf, size, card, k, m, d, film_name);
-        if (dir_exists(buf)) continue;
-        if (k >= DAY_LONG) return make_tagged(buf, roll, film) ? 0 : -1;
-        if (make_tagged(buf, roll, film) && dir_exists(buf)) return 0;
+        if (in_dcim(have, buf)) continue;
+        if (k >= DAY_LONG)
+        {
+            result = make_tagged(buf, roll, film) ? 0 : -1;
+            break;
+        }
+        if (make_tagged(buf, roll, film) && dir_exists(buf)) { result = 0; break; }
         k = DAY_LONG - 1;               /* no long names on this card */
     }
-    return -1;
+    fos_port_free(have);
+    return result;
 }
 
 int fos_lab_prepare(int roll)

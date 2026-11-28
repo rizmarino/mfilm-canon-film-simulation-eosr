@@ -1279,16 +1279,32 @@ void fos_port_close(void *f)
     if (f) FIO_CloseFile(f);
 }
 
+/* A drive this camera has no card slot for (the R has the one SD, B:): not asked. Each failed FindFirst on A: was
+ * one more of the ~68 after which the R could no longer list B:/DCIM (eosr.10). */
+static int no_such_drive(const char *path)
+{
+#ifdef CONFIG_DUAL_SLOT
+    return 0;
+#else
+    return path && path[1] == ':' && path[0] != get_shooting_card()->drive_letter[0];
+#endif
+}
+
+static int list_calls, list_fails;
+
 int fos_port_list(const char *dir, int (*fn)(void *ctx, const char *name, int is_dir), void *ctx)
 {
+    if (no_such_drive(dir)) return -1;
     char path[FIO_MAX_PATH_LENGTH];
     int len = snprintf(path, sizeof(path), "%s", dir);
     if (len > 0 && len < (int) sizeof(path) - 1 && path[len - 1] != '/') strcat(path, "/");
     struct fio_file file;
     struct fio_dirent *d = FIO_FindFirstEx(path, &file);
+    list_calls++;
     if (IS_ERROR(d))
     {
-        dbg("list: can't list %s", path);
+        list_fails++;
+        dbg("list: can't list %s (listing %d, %d failed so far)", path, list_calls, list_fails);
         return -1;
     }
     int n = 0;
