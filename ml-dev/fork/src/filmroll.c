@@ -1285,8 +1285,8 @@ void fos_port_close(void *f)
     if (f) FIO_CloseFile(f);
 }
 
-/* A drive this camera has no card slot for (the R has the one SD, B:): not asked. Each failed FindFirst on A: was
- * one more of the ~68 after which the R could no longer list B:/DCIM (eosr.10). */
+/* A drive this camera has no card slot for (the R has the one SD, B:): not asked. Each failed FindFirst kept one of
+ * Canon's 10 listing slots until power-off (fio-ml.c: ML now empties those), A: included. */
 static int no_such_drive(const char *path)
 {
 #ifdef CONFIG_DUAL_SLOT
@@ -1298,9 +1298,38 @@ static int no_such_drive(const char *path)
 
 static int list_calls, list_fails;
 
+/* Canon's table of open listings (fio-ml.c, EOS R): failed listings used to keep a slot each until power-off, and
+ * ten of them broke every listing after (eosr.10 .. eosr.21). Logged where listings go wrong and when the darkroom
+ * starts, so a log shows whether it still fills up. */
+static void findfile_log(const char *when)
+{
+#ifdef CONFIG_R
+    int dead = 0, live = 0, emptied = 0;
+    if (fio_findfile_stats(&dead, &live, &emptied) < 0)
+        dbg("fio: %s: no listing table check on this firmware", when);
+    else
+        dbg("fio: %s: listing table %d dead, %d open of 10; %d dead emptied since start", when, dead, live, emptied);
+#endif
+}
+
+/* ML/DARKROOM/NOSWEEP.TXT on the card: leave Canon's table as it is (eosr.21 and before), to tell the two apart */
+#define NOSWEEP_FILE "ML/DARKROOM/NOSWEEP.TXT"
+static void findfile_setup()
+{
+#ifdef CONFIG_R
+    uint32_t size = 0;
+    int off = FIO_GetFileSize(NOSWEEP_FILE, &size) == 0;
+    fio_findfile_sweep_set(!off);
+    dbg("fio: emptying dead listing slots %s", off ? "OFF (" NOSWEEP_FILE ")" : "on");
+    findfile_log("start");
+#endif
+}
+
 /* After the first darkroom run of a boot the EOS R can't list any folder (B:/, B:/ML/, B:/DCIM/: eosr.12 log, no
  * recovery in 7 s), though a file that is there still opens. is_dir() is a listing, so every folder then "isn't
- * there", and making it made it again: ML/DARKROOM, DCIM/Nov1128 Velvia50 twice on the card (fsck: duplicated). */
+ * there", and making it made it again: ML/DARKROOM, DCIM/Nov1128 Velvia50 twice on the card (fsck: duplicated).
+ * Cause (eosr.22): Canon's listing table filled up with failed listings (findfile_log); this check stays as the
+ * guard in case it ever fills another way. */
 static int listing_dead()
 {
     struct fio_file file;
@@ -1322,7 +1351,8 @@ int fos_port_list(const char *dir, int (*fn)(void *ctx, const char *name, int is
     if (IS_ERROR(d))
     {
         list_fails++;
-        dbg("list: can't list %s (listing %d, %d failed so far)", path, list_calls, list_fails);
+        dbg("list: can't list %s (code %x; listing %d, %d failed so far)", path, (uint32_t) (uintptr_t) d, list_calls, list_fails);
+        findfile_log("after it");
         return -1;
     }
     int n = 0;
@@ -1539,6 +1569,7 @@ static void dev_prio_read()
         if (dev_prio != 0 && (dev_prio < 0x10 || dev_prio > 0x19)) dev_prio = DEV_PRIO_DEFAULT;
     }
     dbg("darkroom: develops in a task of priority %#x (%s)", dev_prio, found ? DEV_PRIO_FILE : "the default");
+    findfile_log("darkroom");
 }
 
 static uint32_t *bench_w;
@@ -2603,6 +2634,7 @@ static void filmroll_task()
         msleep(100);
     dbg("main: started; memory free: malloc %d KB, AllocateMemory %d KB",
         GetFreeMemForMalloc() / 1024, GetFreeMemForAllocateMemory() / 1024);
+    findfile_setup();
 
     load_fonts();
     load_films();
