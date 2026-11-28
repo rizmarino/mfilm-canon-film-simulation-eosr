@@ -1347,6 +1347,30 @@ int fos_port_remove(const char *path)
     return f ? -1 : 0;
 }
 
+/* How fast is each kind of memory the film OS can have? The CR3 decoder ran about 60 times slower on the camera
+ * than on a PC (eosr.6: 45 s of a frame): 64 KB from each allocator, a read-modify-write pass over it 50 times,
+ * once per start, in the log (address, microseconds; an address from 0x40000000 up is the uncached view). */
+static void mem_bench()
+{
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    const int N = 64 * 1024;
+    for (int k = 0; k < 3; k++)
+    {
+        uint8_t *p = k == 0 ? tmp_malloc(N) : k == 1 ? malloc(N) : fio_malloc(N);
+        const char *name = k == 0 ? "tmp_malloc" : k == 1 ? "malloc" : "fio_malloc";
+        if (!p) { dbg("membench: %s %d KB failed", name, N / 1024); continue; }
+        uint32_t *w = (uint32_t *) p, sum = 0;
+        int t0 = get_us_clock();
+        for (int pass = 0; pass < 50; pass++)
+            for (int i = 0; i < N / 4; i++) { w[i] += i; sum += w[i]; }
+        int us = get_us_clock() - t0;
+        dbg("membench: %s at %x: %d us for 50 passes over 64 KB (%d)", name, (uint32_t) (uintptr_t) p, us, (int) (sum & 1));
+        if (k == 0) tmp_free(p); else if (k == 1) free(p); else fio_free(p);
+    }
+}
+
 void *fos_port_alloc(int size)
 {
     void *p = tmp_malloc(size);
@@ -1553,7 +1577,7 @@ void fos_port_action(int action, int a, int b)
             rewind_roll();
             break;
         case FA_BUSY:
-            if (a && !dev_busy) powersave_prohibit();
+            if (a && !dev_busy) { powersave_prohibit(); mem_bench(); }
             if (!a && dev_busy) powersave_permit();
             dev_busy = a;
             dbg("darkroom: %s; memory free: malloc %d KB, AllocateMemory %d KB", a ? "developing" : "done",
