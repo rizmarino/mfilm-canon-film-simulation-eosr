@@ -1299,6 +1299,25 @@ int fos_port_list(const char *dir, int (*fn)(void *ctx, const char *name, int is
     return n;
 }
 
+/* Make a folder, and the folders above it. Never a top-level folder (B:/ML, B:/DCIM): those are there on any card
+ * this runs from, and is_dir() (a FindFirst) can fail on one for a moment, or on an empty one on exFAT. Creating
+ * it then made ML a second time, eleven times over, in the root of an exFAT card (2026-11-28, fsck: 'ML' filename
+ * is duplicated), which took the module with it. Every folder this does make is logged. */
+static int top_level(const char *p, int len)    /* p[0..len) is "B:/NAME" or "NAME" with no slash in NAME */
+{
+    int start = (len > 2 && p[1] == ':') ? 2 : 0;
+    while (start < len && (p[start] == '/' || p[start] == '\\')) start++;
+    for (int i = start; i < len; i++)
+        if (p[i] == '/' || p[i] == '\\') return 0;
+    return 1;
+}
+
+static void mkdir_logged(const char *dir)
+{
+    dbg("mkdir: %s", dir);
+    FIO_CreateDirectory(dir);
+}
+
 int fos_port_mkdir(const char *path)
 {
     if (!path || !*path) return -1;
@@ -1313,6 +1332,11 @@ int fos_port_mkdir(const char *path)
     {
         sub[--len] = 0;
     }
+    if (top_level(sub, len))
+    {
+        dbg("mkdir: not making the top-level folder %s", sub);
+        return -1;
+    }
 
     /* Create parent directories recursively */
     for (char *p = sub + 1; *p; p++)
@@ -1321,17 +1345,17 @@ int fos_port_mkdir(const char *path)
         {
             char c = *p;
             *p = 0;
-            if (p - sub > 2 || (p - sub == 2 && sub[1] != ':'))
+            if ((p - sub > 2 || (p - sub == 2 && sub[1] != ':')) && !top_level(sub, (int) (p - sub)))
             {
                 if (!is_dir(sub))
                 {
-                    FIO_CreateDirectory(sub);
+                    mkdir_logged(sub);
                 }
             }
             *p = c;
         }
     }
-    FIO_CreateDirectory(sub);
+    mkdir_logged(sub);
     return is_dir(sub) ? 0 : -1;
 }
 
