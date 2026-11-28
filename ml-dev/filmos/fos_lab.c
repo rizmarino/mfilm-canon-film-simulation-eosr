@@ -474,7 +474,7 @@ int fos_lab_scan(struct fos_lab_roll *rolls, int max)
 
 /* ---------------------------------------------------------------- one roll's frames */
 
-struct frames { struct fos_lab_frame *frames; int max, roll; const char *card; const char *folder; };
+struct frames { struct fos_lab_frame *frames; int max, roll; const char *card; const char *folder; int logs; };
 
 static void frames_frame(void *ctx, int no, const char *file, const char *when, const char *fstop)
 {
@@ -490,6 +490,7 @@ static void frames_frame(void *ctx, int no, const char *file, const char *when, 
 static void frames_log(void *ctx, const char *card, const char *folder, const char *name, int number)
 {
     struct frames *s = ctx;
+    s->logs++;
     if (number != s->roll) return;
     set_roll_card(number, card);
     char path[64];
@@ -559,13 +560,21 @@ static void *open_frame_file(char *path)
 int fos_lab_frames(int roll, struct fos_lab_frame *frames, int max)
 {
     memset(frames, 0, sizeof(*frames) * max);
-    struct frames s = { frames, max, roll, 0, 0 };
+    struct frames s = { frames, max, roll, 0, 0, 0 };
     each_log(frames_log, &s);
     int n = 0;
     for (int i = 0; i < max; i++)
     {
         if (frames[i].no) n = i + 1;
         else frames[i].no = i + 1;
+    }
+    if (!n)
+    {
+        /* eosr.8: roll 005 and 006 came out with 0 frames, right after a darkroom run that had worked */
+        char msg[160];
+        snprintf(msg, sizeof(msg), "lab: roll %03d: no frames: %d roll logs listed, %s", roll, s.logs,
+                 s.card ? "its log found but empty or unreadable" : "its log not among them");
+        fos_port_log(msg);
     }
     /* a frame whose file has gone (deleted on the camera, or never a RAW)
      * can't be developed */

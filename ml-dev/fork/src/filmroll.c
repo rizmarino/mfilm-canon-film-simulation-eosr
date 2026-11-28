@@ -1286,7 +1286,11 @@ int fos_port_list(const char *dir, int (*fn)(void *ctx, const char *name, int is
     if (len > 0 && len < (int) sizeof(path) - 1 && path[len - 1] != '/') strcat(path, "/");
     struct fio_file file;
     struct fio_dirent *d = FIO_FindFirstEx(path, &file);
-    if (IS_ERROR(d)) return -1;
+    if (IS_ERROR(d))
+    {
+        dbg("list: can't list %s", path);
+        return -1;
+    }
     int n = 0;
     do
     {
