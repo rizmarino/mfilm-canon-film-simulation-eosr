@@ -486,7 +486,7 @@ void dark_draw()
 #define PANEL_CX (PANEL_X + PANEL_W / 2)
 #define BAR_Y    250
 
-#define WORK_MS  300                    /* developing between two looks at the buttons */
+#define WORK_MS  800                    /* developing between two looks at the buttons (300 until eosr.20: the screen drawn between slices was a tenth of a frame) */
 #define GHOST_MS 2000                   /* the latent image is read again this often */
 #define HOLD_MS  1500                   /* a finished print stays on the paper at least this long */
 

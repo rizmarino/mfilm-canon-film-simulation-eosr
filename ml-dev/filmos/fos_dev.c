@@ -535,6 +535,14 @@ static int fail_mem(struct fos_dev *d, int size)
     return fail(d, d->errbuf);
 }
 
+/* The per-pixel finishing at -O3 on the camera (the module is built -Os): the decoder gained a third from it (eosr.19/20),
+ * and a Large print is 7.5 million pixels through these (eosr.20: 36 s). Not the whole file: the module would grow. */
+#ifdef __ARM__
+#define FOS_HOT __attribute__((optimize("O3")))
+#else
+#define FOS_HOT
+#endif
+
 /* ---- reading */
 
 /* The furthest into a file anything is read from. The offsets in a file
@@ -2212,7 +2220,7 @@ static int quant_alloc(struct fos_dev *d)
     return 1;
 }
 
-static __attribute__((noinline)) void dither_rows(struct fos_dev *d, int y0, int y1)
+static FOS_HOT __attribute__((noinline)) void dither_rows(struct fos_dev *d, int y0, int y1)
 {
     const int W = FOS_PRINT_W;
     const uint8_t *inv = d->inv;
@@ -2486,7 +2494,7 @@ static void stage_key(struct fos_dev *d)
 /* n pixels' sums to camera colour (4096 = white): the means (of counts
  * fixed a, b times along x ra[], rb[]: the even and odd raw rows and
  * columns), less black, balanced */
-static __attribute__((noinline)) void expose_cam(const struct fos_dev *d, const uint32_t *sm, uint16_t *cam, int n,
+static FOS_HOT __attribute__((noinline)) void expose_cam(const struct fos_dev *d, const uint32_t *sm, uint16_t *cam, int n,
                                                  int a, int b, const uint16_t *ra, const uint16_t *rb)
 {
     const int black = d->black16, p0 = d->pre[0], p1 = d->pre[1], p2 = d->pre[2], clip = d->clip;
@@ -2509,7 +2517,7 @@ static __attribute__((noinline)) void expose_cam(const struct fos_dev *d, const 
 
 /* n pixels' camera colour to linear sRGB (4096 = 1.0) at o, exposed and
  * balanced for the film; the highlights into the glow row g from x */
-static __attribute__((noinline)) void expose_lin(const struct fos_dev *d, const uint16_t *cam, uint16_t *o, int n,
+static FOS_HOT __attribute__((noinline)) void expose_lin(const struct fos_dev *d, const uint16_t *cam, uint16_t *o, int n,
                                                  int32_t *g, int x)
 {
     const int m00 = d->mat[0][0], m01 = d->mat[0][1], m02 = d->mat[0][2];
@@ -2543,7 +2551,7 @@ static __attribute__((noinline)) void expose_lin(const struct fos_dev *d, const 
  * read before it is written, and its values only ever overwrite sums
  * already read); the highlights go into the halation grid on the way. The
  * same sums as pixel_linear, walked along the row. */
-static __attribute__((noinline)) void stage_expose(struct fos_dev *d, int y0, int y1)
+static FOS_HOT __attribute__((noinline)) void stage_expose(struct fos_dev *d, int y0, int y1)
 {
     const int W = FOS_PRINT_W;
     uint16_t *lin = (uint16_t *) d->sums;
@@ -2616,7 +2624,7 @@ static void glow_pos(int p, int n, uint8_t *cell, uint8_t *frac)
  * it send over what it sends itself: a highlight's own light is in the
  * film's table already, so a bright wall or a white patch of a chart keeps
  * the table's colour, and the glow falls on what lies beside it. */
-static __attribute__((noinline)) void finish_pos(const uint16_t *lin, uint16_t *pos, int n, int vy, const int16_t *vx,
+static FOS_HOT __attribute__((noinline)) void finish_pos(const uint16_t *lin, uint16_t *pos, int n, int vy, const int16_t *vx,
                                                  const int32_t *grow, const uint8_t *gx, const uint8_t *fx, const int *hal,
                                                  int thr)
 {
@@ -2646,7 +2654,7 @@ static __attribute__((noinline)) void finish_pos(const uint16_t *lin, uint16_t *
     }
 }
 
-static __attribute__((noinline)) void finish_lut(const uint16_t *pos, uint8_t *o, int n)
+static FOS_HOT __attribute__((noinline)) void finish_lut(const uint16_t *pos, uint8_t *o, int n)
 {
     const uint8_t (*lut)[3] = tab->lut;
     for (const uint16_t *e = pos + 3 * n; pos < e; pos += 3, o += 3)
@@ -2912,7 +2920,7 @@ FOS_INLINE int plate_draw(unsigned seed, int x, int y, int f, int w, int h, int 
 
 /* one row of the blend about (x, y), 1/256, from the plate's draws: the same taps grain_row blends
  * along a row of the drawn grain, so the plate holds what the drawn grain would hold there */
-static int plate_row_at(unsigned seed, int x, int y, int f, int w, int h, int wrap,
+static FOS_HOT int plate_row_at(unsigned seed, int x, int y, int f, int w, int h, int wrap,
                         int q3, int q2, int q1, int q0)
 {
     int v = q3 * plate_draw(seed, x, y, f, w, h, wrap);
@@ -2927,7 +2935,7 @@ static int plate_row_at(unsigned seed, int x, int y, int f, int w, int h, int wr
 
 /* one plate pixel's value at the index the sample reads: the same sum finish_grain makes for a
  * print pixel, with the plate's draws instead of the print's */
-static int plate_px(unsigned seed, int i, int j, int f, int w, int h, int wrap, int two,
+static FOS_HOT int plate_px(unsigned seed, int i, int j, int f, int w, int h, int wrap, int two,
                     int q3, int q2, int q1, int q0)
 {
     int x = i - 3, y = j - 3;
@@ -2943,7 +2951,7 @@ static int plate_px(unsigned seed, int i, int j, int f, int w, int h, int wrap, 
     return v;
 }
 
-static int plate_make(int which, unsigned seed, int nf, int w, int h, int q3, int q2, int q1, int q0)
+static FOS_HOT int plate_make(int which, unsigned seed, int nf, int w, int h, int q3, int q2, int q1, int q0)
 {
     fos_port_free(plate[which]);
     plate[which] = (int32_t *) fos_port_alloc(nf * w * h * (int) sizeof(int32_t));
@@ -3008,6 +3016,16 @@ static void plate_build(unsigned seed, int nf, int q3, int q2, int q1, int q0)
     }
 }
 
+/* a coordinate wrapped to plate `which`'s size: what plate_at does inline */
+static int plate_wrap(int which, int i)
+{
+#ifdef FOS_DEV_TEST
+    return pwrap(i, which ? plate_w[1] : plate_w[0]);
+#else
+    return which ? fold257(i) : (i & (FOS_PLATE_SZ - 1));
+#endif
+}
+
 static int plate_at(int f, int x, int y)
 {
 #ifdef FOS_DEV_TEST
@@ -3038,7 +3056,7 @@ static int plate_at(int f, int x, int y)
  * a row a field, the picture unchanged (#188).  The taps reach as far as the clump asks and no
  * further: at a clump below a fifth of a pixel they are the centre alone, and one draw a print
  * pixel is all this costs (#188, review). */
-static __attribute__((noinline)) void finish_grain(uint8_t *o, int n, unsigned seed, int grain, int mono,
+static FOS_HOT __attribute__((noinline)) void finish_grain(uint8_t *o, int n, unsigned seed, int grain, int mono,
                                                    int x0, int y, int q3, int q2, int q1, int q0)
 {
     const int nf = mono ? 1 : 4;
@@ -3062,12 +3080,33 @@ static __attribute__((noinline)) void finish_grain(uint8_t *o, int n, unsigned s
         for (int f = 0; f < nf; f++)
             for (int k = -vx; k < vx; k++)
                 win[r][f][(x0 + k) & 7] = (int16_t) draw(seed, x0 + k, y - vx + r, f);
+    /* the plate's row for y, and where along it x0 falls, once: a pixel then reads its fields at an index that goes on by
+     * one (the wrap at the plate's width), where plate_at made the wraps and the row's address again for every field of
+     * every pixel */
+    const int32_t *pa[4] = { 0, 0, 0, 0 }, *pb[4] = { 0, 0, 0, 0 };
+    int ia = 0, ib = 0, wa = 0, wb = 0;
+    if (pl)
+    {
+        wa = plate_w[0];
+        for (int f = 0; f < nf; f++)
+            pa[f] = plate[0] + ((size_t) f * plate_h[0] + plate_wrap(0, y + plate_oy)) * wa;
+        ia = plate_wrap(0, x0 + plate_ox);
+        if (plate[1])
+        {
+            wb = plate_w[1];
+            for (int f = 0; f < nf; f++)
+                pb[f] = plate[1] + ((size_t) f * plate_h[1] + plate_wrap(1, y + plate_oy)) * wb;
+            ib = plate_wrap(1, x0 + plate_ox);
+        }
+    }
     for (uint8_t *e = o + 3 * n; o < e; o += 3, x0++)
     {
         int k[4];
         if (pl)
         {
-            for (int f = 0; f < nf; f++) k[f] = plate_at(f, x0, y);
+            for (int f = 0; f < nf; f++) k[f] = pa[f][ia] + (pb[f] ? pb[f][ib] : 0);
+            if (++ia == wa) ia = 0;
+            if (++ib == wb) ib = 0;
         }
         else
         {
@@ -3154,7 +3193,7 @@ void fos_dev_test_grain(uint8_t *o, int w, int h, int c, int w_half, float stock
 #endif
 
 /* row y of the print: vignette, halation, the film's table, grain */
-static __attribute__((noinline)) void stage_finish(struct fos_dev *d, int y)
+static FOS_HOT __attribute__((noinline)) void stage_finish(struct fos_dev *d, int y)
 {
     const int W = FOS_PRINT_W, H = FOS_PRINT_H;
     const struct fos_look *L = d->look;
@@ -3333,7 +3372,7 @@ static void big_begin(struct fos_dev *d)
 }
 
 /* a finished row to the print's palette, as dither_rows: for the zoom file */
-static __attribute__((noinline)) void big_dither(struct fos_dev *d, const uint8_t *rgb, uint8_t *idx, int y)
+static FOS_HOT __attribute__((noinline)) void big_dither(struct fos_dev *d, const uint8_t *rgb, uint8_t *idx, int y)
 {
     const int W = d->bw;
     const uint8_t *inv = d->inv;
@@ -3368,7 +3407,7 @@ static __attribute__((noinline)) void big_dither(struct fos_dev *d, const uint8_
 /* row y of the big print into rgb: as stage_expose and stage_finish do a
  * row of the screen's, from its own sums, with the exposure and the glow
  * the screen's print found */
-static __attribute__((noinline)) void big_finish(struct fos_dev *d, int y, uint8_t *rgb)
+static FOS_HOT __attribute__((noinline)) void big_finish(struct fos_dev *d, int y, uint8_t *rgb)
 {
     const int bw = d->bw, sh = d->bshift;
     const struct fos_look *L = d->look;
