@@ -34,7 +34,10 @@
 void *fos_port_alloc(int size);
 void fos_port_free(void *p);
 
-#define BUF_SIZE 32768          /* was 4096: on the camera 6,500+ small reads took ~2 min a frame (2026-11-28) */
+#define BUF_SIZE 32768          /* the smallest a band reads at a time, and the header's window: was 4096, when on the
+                         * camera 6,500+ small reads took ~2 min a frame (2026-11-28) */
+#define BUF_BIG  65536          /* what a band reads at a time when the camera has the memory: a read took ~18 ms
+                         * whatever its size (4 KB, 32 KB: eosr.5-13), so the fewer the better */
 #define MAX_K 24                /* sanity limit of the Golomb parameter (valid streams use <= 16) */
 
 /* wrapping integer arithmetic: LibRaw relies on it, and it keeps garbage input free of UB */
@@ -86,7 +89,7 @@ struct band            /* decoding state of one (tile, plane) */
     int partial;
     int32_t *p;        /* two lines of width+2, then (non partial) one line of width */
     int32_t *lb0, *lb1, *lb2;
-    uint8_t buf[BUF_SIZE];
+    uint8_t *buf;      /* c->bufsize bytes */
 };
 
 struct fos_crx
@@ -102,6 +105,7 @@ struct fos_crx
     int row;           /* next raw row to deliver */
     int cur_trow;      /* tile row the bands are set up for, -1 at start */
     int failed;
+    uint32_t bufsize;  /* what each band reads from the file at a time */
     struct tileplane *tp;   /* [tile][plane] */
     struct band **bands;    /* [tile column][plane] of the current tile row */
 };
@@ -116,7 +120,7 @@ static void fill(struct band *b)
     if (b->pos >= b->size && b->remain)
     {
         struct fos_crx *c = b->c;
-        uint32_t n = b->remain < BUF_SIZE ? b->remain : BUF_SIZE;
+        uint32_t n = b->remain < c->bufsize ? b->remain : c->bufsize;
         b->pos = 0;
         b->foff += b->size;
         if (c->rd(c->ctx, b->foff, b->buf, (int)n) != (int)n)
@@ -893,7 +897,11 @@ void fos_crx_close(struct fos_crx *c)
     if (c->bands)
     {
         for (i = 0; i < c->tcols * 4; i++)
-            if (c->bands[i]) fos_port_free(c->bands[i]);
+            if (c->bands[i])
+            {
+                fos_port_free(c->bands[i]->buf);
+                fos_port_free(c->bands[i]);
+            }
         fos_port_free(c->bands);
     }
     if (c->tp) fos_port_free(c->tp);
@@ -1051,12 +1059,39 @@ struct fos_crx *fos_crx_open(const uint8_t *cmp1, int cmp1_len, unsigned data_of
             c->bands[tc * 4 + p] = b;
         }
     }
+    /* the bands' read buffers: big ones, or where the camera hasn't the memory for 8 of them, the small ones */
+    for (c->bufsize = BUF_BIG; ; c->bufsize = BUF_SIZE)
+    {
+        int n = ncols * 4, ok = 1;
+        for (i = 0; i < n && ok; i++)
+        {
+            struct band *b = c->bands[i];
+            if (!b->buf) b->buf = (uint8_t *)fos_port_alloc((int)c->bufsize);
+            ok = b->buf != 0;
+        }
+        if (ok) break;
+        if (c->bufsize == BUF_SIZE)
+        {
+            *err = "CRX: out of memory";
+            goto fail;
+        }
+        for (i = 0; i < n; i++)
+        {
+            fos_port_free(c->bands[i]->buf);
+            c->bands[i]->buf = 0;
+        }
+    }
     *w = c->w;
     *h = c->h;
     return c;
 fail:
     fos_crx_close(c);
     return 0;
+}
+
+int fos_crx_bufsize(const struct fos_crx *c)
+{
+    return c ? (int)c->bufsize : 0;
 }
 
 int fos_crx_bits(const struct fos_crx *c)

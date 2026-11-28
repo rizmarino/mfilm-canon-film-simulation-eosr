@@ -1231,13 +1231,13 @@ void *fos_port_open(const char *path, int write)
  * an uncached buffer. Taken at start (card_buffer), while there is memory
  * for it: on a 5D Mark II, asked for only when the darkroom first read a
  * roll's log, it wasn't there, and every read came back empty (#10). */
-#define BOUNCE (64 * 1024)
+#define BOUNCE (128 * 1024)
 static uint8_t *bounce = 0;
 static int bounce_size = 0;
 
 static int card_buffer()
 {
-    for (int size = BOUNCE; !bounce && size >= 4096; size /= 4)
+    for (int size = BOUNCE; !bounce && size >= 4096; size /= 2)
     {
         bounce = fio_malloc(size);
         if (bounce) bounce_size = size;
@@ -1462,6 +1462,77 @@ static void bench_run(const char *what, int kind, uint32_t *w, int words)
 }
 
 void *fos_port_alloc(int size);
+/* ---- the darkroom's own task
+ *
+ * On the R Canon's tasks took two thirds of the time of a frame from the film OS task (priority 0x1a: eosr.8's
+ * benchmark, a slice of a loop 2.7 times slower on average than at its fastest, and a card read of any size 18 ms).
+ * So each slice of developing (300 ms) runs in a task of its own at a higher priority, the film OS task waiting;
+ * it lets the others have the processor for 2 ms every 40 ms (fos_port_yield), so Canon's tasks, and ML's redraw,
+ * are held up for 40 ms at most. The priority is DEV_PRIO_DEFAULT, or what ML/DARKROOM/PRIO.TXT says (a number,
+ * 0x.. or decimal; 0 = the film OS task as before): to find the best by trying, without a build. */
+#define DEV_PRIO_DEFAULT 0x14
+#define DEV_PRIO_FILE "ML/DARKROOM/PRIO.TXT"
+static int dev_prio = DEV_PRIO_DEFAULT;
+static struct semaphore *heavy_sem = 0;
+struct heavy_job { void (*fn)(void *); void *arg; volatile int done; };
+
+static void heavy_task(void *p)
+{
+    struct heavy_job *j = p;
+    j->fn(j->arg);
+    j->done = 1;
+    give_semaphore(heavy_sem);
+}
+
+static void run_at(int prio, void (*fn)(void *), void *arg)
+{
+    if (!heavy_sem) heavy_sem = create_named_semaphore("film_dev", SEM_CREATE_LOCKED);
+    struct heavy_job j = { fn, arg, 0 };
+    if (!heavy_sem || !task_create("film_dev", prio, 0x4000, heavy_task, &j))
+    {
+        fn(arg);                        /* no task: here, as before */
+        return;
+    }
+    while (!j.done) take_semaphore(heavy_sem, 1000);
+}
+
+void fos_port_heavy(void (*fn)(void *), void *arg)
+{
+    if (dev_prio >= 8 && dev_prio < 0x1a && dev_busy) run_at(dev_prio, fn, arg);
+    else fn(arg);
+}
+
+void fos_port_yield(void)
+{
+    if (dev_prio >= 8 && dev_prio < 0x1a) msleep(2);
+}
+
+static void dev_prio_read()
+{
+    int size = 0, found = 0;
+    char num[16] = "";
+    char *t = (char *) read_entire_file(DEV_PRIO_FILE, &size);
+    dev_prio = DEV_PRIO_DEFAULT;
+    if (t)
+    {
+        found = size > 0;
+        memcpy(num, t, size < 15 ? (size > 0 ? size : 0) : 15);
+        fio_free(t);
+    }
+    if (found)
+    {
+        dev_prio = (int) strtol(num, 0, 0);
+        if (dev_prio != 0 && (dev_prio < 8 || dev_prio > 0x19)) dev_prio = DEV_PRIO_DEFAULT;
+    }
+    dbg("darkroom: develops in a task of priority %#x (%s)", dev_prio, found ? DEV_PRIO_FILE : "the default");
+}
+
+static uint32_t *bench_w;
+static void bench_task(void *arg)
+{
+    bench_run((const char *) arg, 0, bench_w, 16384);
+}
+
 static void mem_bench()
 {
     static int done = 0;
@@ -1471,10 +1542,19 @@ static void mem_bench()
     dbg("membench: module code at %x (fos_port_alloc), block at %x", (uint32_t) (uintptr_t) fos_port_alloc, (uint32_t) (uintptr_t) w);
     if (!w) return;
     memset(w, 1, 64 * 1024);
+    bench_w = w;
     bench_run("register loop, 2000 iterations a slice", 0, w, 16384);
     bench_run("4 KB loop, 2000 iterations a slice", 1, w, 1024);
     bench_run("64 KB loop, 2000 iterations a slice", 1, w, 16384);
     bench_run("memcpy of 32 KB a slice", 2, w, 16384);
+    /* the same register loop in tasks of higher priority: which of them Canon's tasks no longer hold up */
+    static const int prios[] = { 0x18, 0x16, 0x14, 0x12, 0x10 };
+    static char what[5][48];
+    for (int i = 0; i < 5; i++)
+    {
+        snprintf(what[i], sizeof(what[i]), "register loop at priority %#x", prios[i]);
+        run_at(prios[i], bench_task, what[i]);
+    }
     tmp_free(w);
 }
 
@@ -1684,7 +1764,7 @@ void fos_port_action(int action, int a, int b)
             rewind_roll();
             break;
         case FA_BUSY:
-            if (a && !dev_busy) { powersave_prohibit(); mem_bench(); }
+            if (a && !dev_busy) { powersave_prohibit(); mem_bench(); dev_prio_read(); }
             if (!a && dev_busy) powersave_permit();
             dev_busy = a;
             dbg("darkroom: %s; memory free: malloc %d KB, AllocateMemory %d KB", a ? "developing" : "done",

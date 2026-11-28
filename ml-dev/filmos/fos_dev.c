@@ -396,6 +396,7 @@ struct fos_dev
     uint16_t *crxrow;                   /* its current raw row */
     float black_fixed;                  /* the black level the frame itself states (a CR3's), 0 if it doesn't */
     int crx_reads, crx_read_ms;         /* what the CR3 decoder asked of the card, for the log */
+    int crx_buf;                        /* how much of the file each of its streams reads at a time */
     int pre[3];                         /* the frame's white balance and white level, raw/16 -> 1/4096, << 14 */
     int mat[3][3];                      /* camera -> linear sRGB, 1/4096 */
     int mul[3];                         /* exposure and film balance, 1/4096 */
@@ -872,6 +873,7 @@ static int parse_cr3(struct fos_dev *d)
     d->crx = fos_crx_open(best_cmp1, best_len, best_off, best_size, crx_rd, d, &w, &hh, &err);
     if (!d->crx) return fail(d, err ? err : "can't read this CR3");
     d->wide = w; d->high = hh; d->clrs = 1; d->bits = fos_crx_bits(d->crx);
+    d->crx_buf = fos_crx_bufsize(d->crx);
     d->slices[0] = 0;
     return 1;
 }
@@ -3434,30 +3436,47 @@ static void log_times(struct fos_dev *d)
     fos_port_log(msg);
     if (d->crx_reads)
     {
-        snprintf(msg, sizeof(msg), "dev: frame %d: the CR3 decoder read the card %d times, %d ms of the read time above",
-                 d->frame, d->crx_reads, d->crx_read_ms);
+        snprintf(msg, sizeof(msg), "dev: frame %d: the CR3 decoder read the card %d times (%d KB at a time), %d ms of the read time above",
+                 d->frame, d->crx_reads, d->crx_buf / 1024, d->crx_read_ms);
         fos_port_log(msg);
     }
 }
 
 static int dev_step(struct fos_dev *d, int budget_ms);
 
-int fos_dev_step(struct fos_dev *d, int budget_ms)
+/* The camera may run the work in a task of its own, at a higher priority than the one that draws (Canon's
+ * tasks took two thirds of the time of a frame on the EOS R): fos_port_heavy runs fn(arg) there and returns
+ * when it is done; by default (the desktop) it runs it here. fos_port_yield gives the camera's other tasks
+ * a moment, now and then, for the high priority's sake. */
+__attribute__((weak)) void fos_port_heavy(void (*fn)(void *), void *arg) { fn(arg); }
+__attribute__((weak)) void fos_port_yield(void) {}
+
+struct step_job { struct fos_dev *d; int budget_ms, p; };
+
+static void step_job(void *arg)
 {
-    if (!d) return -1;
+    struct step_job *j = arg;
+    struct fos_dev *d = j->d;
     int was = d->stage;
     d->t_mark = fos_port_ms();
     d->t_stage = d->stage;
-    int p = dev_step(d, budget_ms);
+    j->p = dev_step(d, j->budget_ms);
     int now = fos_port_ms();
     if (d->t_stage < ST_COUNT) d->ms[d->t_stage] += now - d->t_mark;
     if (d->stage == ST_DONE && was != ST_DONE) log_times(d);
-    return p;
+}
+
+int fos_dev_step(struct fos_dev *d, int budget_ms)
+{
+    if (!d) return -1;
+    struct step_job j = { d, budget_ms, -1 };
+    fos_port_heavy(step_job, &j);
+    return j.p;
 }
 
 static int dev_step(struct fos_dev *d, int budget_ms)
 {
-    int t0 = fos_port_ms(), cap = fos_port_dev_cap(), slices = 0;
+    int t0 = fos_port_ms(), cap = fos_port_dev_cap(), slices = 0, t_yield = t0;
     const int W = FOS_PRINT_W, H = FOS_PRINT_H, N = W * H;
     for (;;)
     {
@@ -3466,6 +3485,7 @@ static int dev_step(struct fos_dev *d, int budget_ms)
         d->t_mark = now;
         d->t_stage = d->stage;
         if (!((now - t0 < budget_ms || d->stage == ST_OPEN) && (!cap || slices++ < cap))) break;
+        if (now - t_yield >= 40) { fos_port_yield(); t_yield = fos_port_ms(); }
         switch (d->stage)
         {
             case ST_OPEN:
