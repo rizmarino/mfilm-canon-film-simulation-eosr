@@ -438,10 +438,47 @@ static void expsim_step()
 
 /* each frame is saved with a full-size RAW (RAW, or RAW+JPEG), so the
  * darkroom can develop it; a JPEG, mRAW or sRAW alone it can't */
+#ifdef CONFIG_R
+/* On riz's R, ML's pic_quality (PROP_PIC_QUALITY2) read 0x03030100, JPEG L, at every start while every frame came
+ * out as a full RAW CR3 (eosr.3, 2026-11-28: 1X5A0736-0739, EXIF Quality RAW): so on the R the warnings go by
+ * what reaches the card instead. A few seconds after a frame its file is looked for: a JPG without a CR3 is a
+ * frame the darkroom can't develop. The property's value goes in the log with each check, to find the right one. */
+static int raw_check_file = -1, raw_check_due = 0, raw_check_until = 0;
+
+static void raw_check_later(int file_number)
+{
+    int now = get_ms_clock();
+    raw_check_file = file_number;
+    raw_check_due = now + 3000;
+    raw_check_until = now + 20000;      /* a long burst can keep Canon writing */
+}
+
+static void raw_check_step()
+{
+    if (raw_check_file < 0 || get_ms_clock() - raw_check_due < 0) return;
+    char cr3[96], jpg[96];
+    snprintf(cr3, sizeof(cr3), "%s/%s%04d.CR3", get_dcim_dir(), get_file_prefix(), raw_check_file);
+    snprintf(jpg, sizeof(jpg), "%s/%s%04d.JPG", get_dcim_dir(), get_file_prefix(), raw_check_file);
+    int raw = is_file(cr3), jpeg = !raw && is_file(jpg);
+    if (!raw && !jpeg && get_ms_clock() - raw_check_until < 0)
+    {
+        raw_check_due = get_ms_clock() + 1000;      /* not written yet */
+        return;
+    }
+    dbg("capture: file %d %s (pic_quality %x)", raw_check_file, raw ? "CR3" : jpeg ? "JPG only" : "not found", pic_quality);
+    if (jpeg)
+    {
+        beep();
+        NotifyBox(5000, "Frame %d is JPEG only: set RAW", frames_shot);
+    }
+    raw_check_file = -1;
+}
+#endif
+
 static int saves_raw()
 {
 #ifdef CONFIG_R
-    return (pic_quality & 0x600) != 0;                          /* RAW or C-RAW (DIGIC 8 encoding, lens.c) */
+    return 1;                                                   /* checked on the card instead (raw_check_step) */
 #else
     return (pic_quality & 0x60000) && !(pic_quality & 0xF);     /* raw bits, raw size 0 */
 #endif
@@ -570,6 +607,9 @@ static void record_frame(int file_number)
 
     /* the warning at loading is easy to miss, and then a whole roll can't
      * be developed: say it with each frame */
+#ifdef CONFIG_R
+    raw_check_later(file_number);
+#endif
     if (!saves_raw())
     {
         dbg("frame %d: quality %x, no RAW", frames_shot, pic_quality);
@@ -2342,6 +2382,9 @@ static void filmroll_task()
     TASK_LOOP
     {
         poll_frames();
+#ifdef CONFIG_R
+        raw_check_step();
+#endif
 
         /* the roll has just been finished: once the camera is quiet, ask
          * whether to develop it now or load a new one first */
