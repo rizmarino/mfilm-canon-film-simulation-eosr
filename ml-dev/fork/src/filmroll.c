@@ -1290,35 +1290,18 @@ static int no_such_drive(const char *path)
 #endif
 }
 
-static int list_calls, list_fails, probes;
+static int list_calls, list_fails;
 
-/* B:/DCIM, or B:/DCIM/100EOS_R, can't be listed although it is there. What still works, and does it come back? */
-static void probe_dcim(const char *path)
+/* After the first darkroom run of a boot the EOS R can't list any folder (B:/, B:/ML/, B:/DCIM/: eosr.12 log, no
+ * recovery in 7 s), though a file that is there still opens. is_dir() is a listing, so every folder then "isn't
+ * there", and making it made it again: ML/DARKROOM, DCIM/Nov1128 Velvia50 twice on the card (fsck: duplicated). */
+static int listing_dead()
 {
-    if (probes++ >= 3) return;
     struct fio_file file;
-    static const char *other[] = { "B:/DCIM", "B:/DCIM/*", "B:/DCIM/100EOS_R/ROLL_001.TXT", "B:/ML/", "B:/" };
-    for (int i = 0; i < 5; i++)
-    {
-        struct fio_dirent *d = FIO_FindFirstEx(other[i], &file);
-        int ok = !IS_ERROR(d);
-        if (ok) FIO_FindClose(d);
-        dbg("probe: list %s: %s", other[i], ok ? "works" : "fails");
-    }
-    FILE *f = FIO_OpenFile("B:/DCIM/100EOS_R/ROLL_001.TXT", O_RDONLY | O_SYNC);
-    char head[8] = "";
-    int got = f ? FIO_ReadFile(f, head, 6) : -1;
-    if (f) FIO_CloseFile(f);
-    dbg("probe: open ROLL_001.TXT: %s, read %d (%.6s), size %d", f ? "works" : "fails", got, head, (int) FIO_GetFileSize_direct("B:/DCIM/100EOS_R/ROLL_001.TXT"));
-    for (int wait = 1; wait <= 3; wait++)
-    {
-        msleep(wait == 1 ? 500 : wait == 2 ? 2000 : 5000);
-        struct fio_dirent *d = FIO_FindFirstEx(path, &file);
-        int ok = !IS_ERROR(d);
-        if (ok) FIO_FindClose(d);
-        dbg("probe: %s again after %d ms: %s", path, wait == 1 ? 500 : wait == 2 ? 2500 : 7500, ok ? "works" : "fails");
-        if (ok) break;
-    }
+    struct fio_dirent *d = FIO_FindFirstEx(fos_port_card(), &file);
+    if (IS_ERROR(d)) return 1;
+    FIO_FindClose(d);
+    return 0;
 }
 
 int fos_port_list(const char *dir, int (*fn)(void *ctx, const char *name, int is_dir), void *ctx)
@@ -1334,7 +1317,6 @@ int fos_port_list(const char *dir, int (*fn)(void *ctx, const char *name, int is
     {
         list_fails++;
         dbg("list: can't list %s (listing %d, %d failed so far)", path, list_calls, list_fails);
-        if (!strcmp(path, "B:/DCIM/") || !strcmp(path, "B:/DCIM/100EOS_R/")) probe_dcim(path);
         return -1;
     }
     int n = 0;
@@ -1368,10 +1350,25 @@ static void mkdir_logged(const char *dir)
     FIO_CreateDirectory(dir);
 }
 
+#define KNOWN_DIRS 24
+static char known_dir[KNOWN_DIRS][64];
+static int n_known_dir;
+
+static int is_known_dir(const char *p)
+{
+    for (int i = 0; i < n_known_dir; i++)
+        if (!strcmp(known_dir[i], p)) return 1;
+    return 0;
+}
+
+static void remember_dir(const char *p)
+{
+    if (n_known_dir < KNOWN_DIRS && strlen(p) < sizeof(known_dir[0]) && !is_known_dir(p)) strcpy(known_dir[n_known_dir++], p);
+}
+
 int fos_port_mkdir(const char *path)
 {
-    if (!path || !*path) return -1;
-    if (is_dir(path)) return 0;
+    if (!path || !*path || no_such_drive(path)) return -1;
 
     char sub[FIO_MAX_PATH_LENGTH];
     int len = snprintf(sub, sizeof(sub), "%s", path);
@@ -1381,6 +1378,17 @@ int fos_port_mkdir(const char *path)
     while (len > 0 && (sub[len - 1] == '/' || sub[len - 1] == '\\'))
     {
         sub[--len] = 0;
+    }
+    if (is_dir(path))
+    {
+        remember_dir(sub);
+        return 0;
+    }
+    if (is_known_dir(sub)) return 0;        /* seen before: a listing that fails now is not a folder gone */
+    if (listing_dead())
+    {
+        dbg("mkdir: no folder listing now, not making %s", sub);
+        return -1;
     }
     if (top_level(sub, len))
     {
@@ -1406,7 +1414,9 @@ int fos_port_mkdir(const char *path)
         }
     }
     mkdir_logged(sub);
-    return is_dir(sub) ? 0 : -1;
+    int ok = is_dir(sub);
+    if (ok) remember_dir(sub);
+    return ok ? 0 : -1;
 }
 
 /* Canon's FIO_RemoveFile, for a file or an empty folder. Whether it takes a

@@ -185,12 +185,19 @@ int fos_lab_dcim_dir(char *buf, int size, int roll, int film, const char *when)
     if (m < 1 || m > 12 || d < 1 || d > 31) return -1;
     film = fos_clamp(film, 0, fos_nfilms - 1);
     const char *film_name = fos_films[film].shortname ? fos_films[film].shortname : fos_films[film].key;
+    static struct dcim_names last;          /* the last listing that worked: later ones fail on the EOS R */
+    static int have_last;
     struct dcim_names *have = fos_port_alloc((int) sizeof(*have));
     if (!have) return -1;
     have->n = 0;
     char dcim[64];
     snprintf(dcim, sizeof(dcim), "%sDCIM", card);
-    fos_port_list(dcim, dcim_name, have);
+    if (fos_port_list(dcim, dcim_name, have) >= 0)
+    {
+        last = *have;
+        have_last = 1;
+    }
+    else if (have_last) *have = last;
     int result = -1;
     /* developed before: its folder, long or short (so a card without long
      * names doesn't get the long one tried again each time), whichever of
