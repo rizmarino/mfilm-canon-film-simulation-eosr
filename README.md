@@ -236,6 +236,8 @@ still wrong. If you have one marked *needs a tester*, you can help: [TESTING.md]
 **Not yet:** 5D Mark IV, 5DS R, 6D Mark II, 7D Mark II, 77D, 80D, 200D, 750D, 850D, M50, R, R5, R6, RP, SX70 HS, SX740 HS (Magic Lantern itself is still experimental on these) · 7D (Magic Lantern's current source doesn't build it) · 800D, M6 (Magic Lantern has no port for it yet).
 <!-- cameras:end -->
 
+**EOS R:** an experimental port runs on this fork's `eosr` branch, on its own Magic Lantern build: what works and what doesn't, in [docs/eos-r.md](docs/eos-r.md).
+
 ✅ tried on the camera and works · ⚠️ tried, with a problem · 🧪 builds; waiting for someone to try it. From 0.2 the film OS is a module on every camera ([why](ml-dev/MEMORY.md)): one zip a camera. *0.2 not confirmed here yet*: the camera worked up to 0.1.6, with the film OS built in, and nobody has said yet whether 0.2's module starts on it. The card files are in each
 [release](../../releases/latest). Up to 0.2.3 a zip's name has no version in it: `M-Film-camera-EOSM.202.zip`. The list lives in [`ml-dev/cameras.txt`](ml-dev/cameras.txt); porting
 notes in [PORTING.md](PORTING.md).
