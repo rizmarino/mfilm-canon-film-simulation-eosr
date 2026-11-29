@@ -21,7 +21,7 @@ tried on the camera yet
 | Film shelf, loading a roll | ✅ | One dial on the R: the top dial moves along the films like the wheel |
 | Winding on with SET (Realistic mode) | ✅ | |
 | Rewinding (Realistic mode) | ✅ | |
-| Touch bar | ⚠️ | With Canon's touch bar (M-Fn bar) set to ISO speed, a swipe changes Canon's ISO, even with M-Film's screens up, and the roll then shoots at that ISO instead of the film's. M-Film maps swipes to the wheel, but whether they reach it with the bar set to Off hasn't been tried yet |
+| Touch bar | ✅ | Swipes work as the wheel in M-Film's screens: through the menus, and zoom in a print. Tried with Canon's touch bar (M-Fn bar) set to Off and to ISO speed. Set to ISO speed, it has also changed Canon's ISO: check the ISO before shooting a roll |
 | Viewfinder HUD over LiveView | ⚠️ | Shows with a roll loaded; no light meter needle (Magic Lantern can't read the R's meter yet) |
 | Movie mode | ❌ | M-Film stays out of movie mode by design. Shoot in photo mode with the mode dial on M or Av |
 | Top plate | ❌ | DSLR-only: the R is mirrorless, so it always has LiveView |
