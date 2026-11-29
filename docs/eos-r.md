@@ -5,7 +5,7 @@ top of an EOS R build of Magic Lantern, which isn't upstream's: the
 [`mfilm` branch of rizmarino/magiclantern-eosr](https://github.com/rizmarino/magiclantern-eosr/tree/mfilm).
 Magic Lantern itself is still experimental on the R, so treat all of this as a test build.
 
-Status as of **0.2.4-eosr.23** (29 November 2026). Every result is from one camera, one card and one tester.
+Status as of **0.2.4-eosr.26** (29 November 2026). Every result is from one camera, one card and one tester.
 
 ✅ tried on the camera and works · ⚠️ works, with a limit · ❌ doesn't work on the R · 🧪 in the build, not
 tried on the camera yet
@@ -43,6 +43,7 @@ tried on the camera yet
 | Developing plain RAW `.CR3` | ✅ | New decoder for the R's CR3, bit for bit the same as LibRaw's on 100 test images on a PC |
 | Small prints (720 × 480) | ✅ | About 33–36 s a frame |
 | Large prints (3360 × 2240) | ✅ | About 72–88 s a frame, with a zoom file (7.5 MB a frame); no seams |
+| Portrait frames | ✅ | Upright at every size: Small 320 × 480 (the height of the screen's print), Large 2240 × 3360 in about 97 s. Before eosr.26 a Large portrait froze or restarted the camera |
 | Medium prints (2240 × 1493) | ✅ | About 57 s a frame, with a zoom file (3.3 MB a frame); no seams |
 | Shooting and developing in one session | ✅ | Since eosr.22. Before that the camera had to be switched off and on between shooting and developing (Canon's folder-listing table filled up) |
 | Several darkroom runs without switching off | ✅ | |
@@ -61,6 +62,7 @@ tried on the camera yet
 - **A frame with no file.** After the card has been in a computer, Canon's file number can jump by one (739 →
   741). M-Film counts that as an exposure: the darkroom skips it, but it uses up a frame of the roll.
 - **Rolls loaded and rewound without shooting** stay on the card as empty rolls.
+- **Medium portrait prints** haven't been tried (Medium landscape and Large portrait work).
 - **Stopping the darkroom part-way through a frame** leaves that frame's JPEG on the card, cut off: the bottom of the
   picture is black, and the roll has no contact sheet. Delete the JPEG, then develop the roll again.
 - **exFAT cards.** Builds before eosr.22 could duplicate the `ML` folder on an exFAT card (a broken folder
