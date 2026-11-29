@@ -46,7 +46,7 @@ tried on the camera yet
 | Medium prints | 🧪 | Not tried; it needs less memory than Large, which works |
 | Shooting and developing in one session | ✅ | Since eosr.22. Before that the camera had to be switched off and on between shooting and developing (Canon's folder-listing table filled up) |
 | Several darkroom runs without switching off | ✅ | |
-| Viewing the prints in the camera | ✅ | The roll's prints on the camera's screen. Zooming into a Large print (the `.ZOM` file) hasn't been reported on its own |
+| Viewing the prints in the camera | ✅ | The roll's prints on the camera's screen, and zooming into a Large print (wheel to zoom, arrows to move) |
 | Developing with Darkrooms on a computer | 🧪 | The RAWs and roll logs are the same as on other cameras; not tried with R files yet |
 
 ## Known limits
