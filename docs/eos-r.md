@@ -5,7 +5,7 @@ top of an EOS R build of Magic Lantern, which isn't upstream's: the
 [`mfilm` branch of rizmarino/magiclantern-eosr](https://github.com/rizmarino/magiclantern-eosr/tree/mfilm).
 Magic Lantern itself is still experimental on the R, so treat all of this as a test build.
 
-Status as of **0.2.4-eosr.26** (29 November 2026). Every result is from one camera, one card and one tester.
+Status as of **0.2.4-eosr.27** (29 November 2026). Every result is from one camera, one card and one tester.
 
 ✅ tried on the camera and works · ⚠️ works, with a limit · ❌ doesn't work on the R · 🧪 in the build, not
 tried on the camera yet
@@ -63,8 +63,9 @@ tried on the camera yet
   741). M-Film counts that as an exposure: the darkroom skips it, but it uses up a frame of the roll.
 - **Rolls loaded and rewound without shooting** stay on the card as empty rolls.
 - **Medium portrait prints** haven't been tried (Medium landscape and Large portrait work).
-- **Stopping the darkroom part-way through a frame** leaves that frame's JPEG on the card, cut off: the bottom of the
-  picture is black, and the roll has no contact sheet. Delete the JPEG, then develop the roll again.
+- **Stopping the darkroom part-way through a frame** is safe since eosr.27: the frame's half-written JPEG and zoom file
+  are taken off the card, and the next run develops it again. Builds before that left a JPEG with its bottom black:
+  delete it, then develop the roll again.
 - **exFAT cards.** Builds before eosr.22 could duplicate the `ML` folder on an exFAT card (a broken folder
   listing). If the card's root shows `ML` more than once, stop using it and run `fsck.exfat` on a computer:
   it puts the original back.
