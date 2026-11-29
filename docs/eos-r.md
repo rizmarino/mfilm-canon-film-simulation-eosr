@@ -5,7 +5,7 @@ top of an EOS R build of Magic Lantern, which isn't upstream's: the
 [`mfilm` branch of rizmarino/magiclantern-eosr](https://github.com/rizmarino/magiclantern-eosr/tree/mfilm).
 Magic Lantern itself is still experimental on the R, so treat all of this as a test build.
 
-Status as of **0.2.4-eosr.27** (29 November 2026). Every result is from one camera, one card and one tester.
+Status as of **0.2.4-eosr.29** (29 November 2026). Every result is from one camera, one card and one tester.
 
 ✅ tried on the camera and works · ⚠️ works, with a limit · ❌ doesn't work on the R · 🧪 in the build, not
 tried on the camera yet
@@ -22,7 +22,8 @@ tried on the camera yet
 | Winding on with SET (Realistic mode) | ✅ | |
 | Rewinding (Realistic mode) | ✅ | |
 | Touch bar | ✅ | In M-Film's screens swipes work as the wheel: through the menus, and zoom in a print, whatever Canon's touch bar (M-Fn bar) is set to. While shooting, the bar does what Canon's setting says: set to ISO speed, a swipe changes the ISO, and the roll then shoots at that ISO instead of the film's. Set it to Off to keep the film's ISO |
-| Viewfinder HUD over LiveView | ⚠️ | Shows with a roll loaded; no light meter needle (Magic Lantern can't read the R's meter yet) |
+| Viewfinder HUD over LiveView | ✅ | Shows with a roll loaded, with the lens's aperture (since eosr.29: before, every f/1.8 lens showed f/1.6) |
+| Light meter needle | ⚠️ | Since eosr.29. The R gives Magic Lantern no meter reading, so M-Film meters LiveView itself (centre-weighted). Needs Canon's **Exposure simulation** on, or there is no needle. Follows the light and the aperture; against the pictures taken it reads within about 1 stop, not calibrated finer yet |
 | Movie mode | ❌ | M-Film stays out of movie mode by design. Shoot in photo mode with the mode dial on M or Av |
 | Top plate | ❌ | DSLR-only: the R is mirrorless, so it always has LiveView |
 
