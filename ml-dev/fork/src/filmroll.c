@@ -899,6 +899,10 @@ static void film_ui_close()
 }
 
 static void screen_dim(int on);
+#ifdef CONFIG_R
+static void screen_pace_open();
+static void screen_pace_close();
+#endif
 
 /* frame times are kept while the film OS runs and logged when it closes:
  * writing the card in the middle of an animation would stall it */
@@ -915,8 +919,14 @@ static void ui_task(int open)
     memset(&stat_all, 0, sizeof(stat_all));
 
     int t0 = get_ms_clock();
+#ifdef CONFIG_R
+    screen_pace_open();
+#endif
     fos_ui_run(open);
     int ran = get_ms_clock() - t0, on = DISPLAY_IS_ON, gui = CURRENT_GUI_MODE;
+#ifdef CONFIG_R
+    screen_pace_close();        /* lets go of the screen first; logs this session's screen numbers */
+#endif
     const char *why = ui_left_for ? ui_left_for : "by itself";
 
     film_ui_close();
@@ -980,8 +990,138 @@ int fos_port_us()
 
 static void ui_overdrawn_check(int at_once);
 
+#ifdef CONFIG_R
+/* ---- whole frames to the screen (eosr.23). ML's redraw_task (0x1e) converts the indexed layer to the RGBA screen
+ * below this task's priority (0x1a): a fade or the shutter wrote the next frame while a conversion was half done,
+ * so frames reached the screen torn, and most never reached it ('glitchy and jerky', riz). Now each frame waits
+ * for the one before it to be on screen, is written while conversions are held, and is pushed once when the UI
+ * loop rests (fos_port_sleep). bmp.c r_frame_begin/r_frame_end. ML/DARKROOM/NOPACE.TXT: off. */
+extern int r_frame_begin(int max_wait_ms);
+extern void r_frame_end(void);
+extern uint32_t r_refresh_count, r_refresh_us_sum, r_conv_us_sum, r_ximr_us_sum, r_refresh_words_sum;
+extern int r_store_pairs;
+#define NOPACE_FILE "ML/DARKROOM/NOPACE.TXT"
+#define PACE_WAIT_MAX 150
+static int pace_on = 1;
+static int frame_open, frame_rows;
+static int sess_pairs;                  /* this session's stores (r_store_pairs), for the log */
+
+struct screen_snap { uint32_t passes, us, conv, ximr, words; };
+static void screen_snap(struct screen_snap *s)
+{
+    s->passes = r_refresh_count; s->us = r_refresh_us_sum; s->conv = r_conv_us_sum;
+    s->ximr = r_ximr_us_sum; s->words = r_refresh_words_sum;
+}
+
+/* a run of whole-screen frames (a fade, the shutter, a full redraw) and what the screen made of it; kept in memory
+ * and logged when the film OS closes (a log line in the middle of an animation would stall it) */
+#define RUNS 12
+static struct { int frames, ms, waited, gave_up; struct screen_snap d; } runs[RUNS];
+static int n_runs, runs_dropped;
+static int run_frames, run_t0, run_last, run_waited, run_gave_up;
+static struct screen_snap run_s0;
+
+static struct { int frames, waits, wait_ms, wait_max, gave_up; struct screen_snap s0; } sess;
+
+static void run_close()
+{
+    if (!run_frames) return;
+    if (run_frames >= 2 && n_runs < RUNS)
+    {
+        struct screen_snap s;
+        screen_snap(&s);
+        runs[n_runs].frames = run_frames;
+        runs[n_runs].ms = get_ms_clock() - run_t0;
+        runs[n_runs].waited = run_waited;
+        runs[n_runs].gave_up = run_gave_up;
+        runs[n_runs].d.passes = s.passes - run_s0.passes;
+        runs[n_runs].d.us = s.us - run_s0.us;
+        runs[n_runs].d.conv = s.conv - run_s0.conv;
+        runs[n_runs].d.ximr = s.ximr - run_s0.ximr;
+        runs[n_runs].d.words = s.words - run_s0.words;
+        n_runs++;
+    }
+    else if (run_frames >= 2) runs_dropped++;
+    run_frames = 0;
+}
+
+static void frame_begin()
+{
+    int w = r_frame_begin(PACE_WAIT_MAX);
+    frame_open = 1;
+    frame_rows = 0;
+    if (w < 0) { sess.gave_up++; run_gave_up++; w = PACE_WAIT_MAX; }
+    else if (w > 0) sess.waits++;
+    sess.wait_ms += w;
+    if (w > sess.wait_max) sess.wait_max = w;
+    run_waited += w;
+}
+
+static void frame_end()
+{
+    if (!frame_open) return;
+    frame_open = 0;
+    int full = frame_rows >= FOS_H, now = get_ms_clock();
+    /* before the push: the run's own conversions are all done (frame_begin waited). Whole-screen frames far apart
+     * (two redraws, not an animation) are runs of their own. */
+    if (!full || (run_frames && now - run_last > 200)) run_close();
+    r_frame_end();
+    sess.frames++;
+    if (full)
+    {
+        if (!run_frames)
+        {
+            run_t0 = now;
+            run_waited = run_gave_up = 0;
+            screen_snap(&run_s0);
+        }
+        run_frames++;
+        run_last = now;
+    }
+}
+
+static void screen_pace_open()
+{
+    static int session = 0;
+    memset(&sess, 0, sizeof(sess));
+    n_runs = runs_dropped = run_frames = 0;
+    frame_open = 0;
+    r_store_pairs = sess_pairs = pace_on && (session++ & 1);     /* A/B: every other film OS session */
+    screen_snap(&sess.s0);
+}
+
+/* after the film OS has closed: the screen numbers of this session, then each whole-screen run */
+static void screen_pace_close()
+{
+    frame_end();
+    run_close();
+    r_store_pairs = 0;
+    struct screen_snap s;
+    screen_snap(&s);
+    int p = s.passes - sess.s0.passes;
+    dbg("screen: %s, stores %s; %d frames pushed, %d passes, %d ms a pass (convert %d, Ximr %d), %d KB changed a pass",
+        pace_on ? "whole frames" : "frames as drawn (" NOPACE_FILE ")", sess_pairs ? "paired" : "single",
+        sess.frames, p, p ? (int) (s.us - sess.s0.us) / p / 1000 : 0, p ? (int) (s.conv - sess.s0.conv) / p / 1000 : 0,
+        p ? (int) (s.ximr - sess.s0.ximr) / p / 1000 : 0, p ? (int) (s.words - sess.s0.words) / p * 4 / 1024 : 0);
+    dbg("screen: frames waited for the screen %d times, %d ms in all, longest %d ms, gave up %d times",
+        sess.waits, sess.wait_ms, sess.wait_max, sess.gave_up);
+    for (int i = 0; i < n_runs; i++)
+    {
+        int q = runs[i].d.passes;
+        dbg("screen: run %d: %d whole-screen frames in %d ms, %d passes = %d/s; a pass %d ms (convert %d, Ximr %d), waited %d ms%s",
+            i + 1, runs[i].frames, runs[i].ms, q, runs[i].ms ? q * 1000 / runs[i].ms : 0,
+            q ? (int) runs[i].d.us / q / 1000 : 0, q ? (int) runs[i].d.conv / q / 1000 : 0,
+            q ? (int) runs[i].d.ximr / q / 1000 : 0, runs[i].waited, runs[i].gave_up ? ", gave up" : "");
+    }
+    if (runs_dropped) dbg("screen: %d more runs not kept", runs_dropped);
+}
+#endif
+
 void fos_port_sleep(int ms)
 {
+#ifdef CONFIG_R
+    frame_end();
+#endif
     msleep(ms);
     int now = get_ms_clock();
 
@@ -1012,6 +1152,9 @@ void fos_port_sleep(int ms)
      * not on a camera that never keeps it (#73, hold_again) */
     int let_go = !canon_gui_front_buffer_disabled() && hold_again("film os");
     ui_overdrawn_check(let_go);
+#ifdef CONFIG_R
+    frame_end();                /* rows put back over what Canon drew: on screen now, not after the next frame */
+#endif
 }
 
 int fos_port_key()
@@ -1165,11 +1308,21 @@ void fos_port_present(const uint8_t *rows, int pitch, int y0, int y1)
         return;
     y0 = COERCE(y0, 0, FOS_H);
     y1 = COERCE(y1, y0, FOS_H);
+#ifdef CONFIG_R
+    if (pace_on && ui_running && !frame_open) frame_begin();
+#endif
     for (int y = y0; y < y1; y++)
     {
         memcpy(vram + y * BMPPITCH, rows + (y - y0) * pitch, FOS_W);
         shown_sum[y] = row_sum(vram + y * BMPPITCH);
     }
+#ifdef CONFIG_R
+    if (frame_open)
+    {
+        frame_rows += y1 - y0;
+        return;                 /* pushed whole at the frame's end (fos_port_sleep) */
+    }
+#endif
     FOS_PUSH();
 }
 
@@ -1322,6 +1475,8 @@ static void findfile_setup()
     fio_findfile_sweep_set(!off);
     dbg("fio: emptying dead listing slots %s", off ? "OFF (" NOSWEEP_FILE ")" : "on");
     findfile_log("start");
+    pace_on = FIO_GetFileSize(NOPACE_FILE, &size) != 0;
+    dbg("screen: whole frames %s", pace_on ? "on (stores single and paired in turn, one film OS session each)" : "OFF (" NOPACE_FILE ")");
 #endif
 }
 
