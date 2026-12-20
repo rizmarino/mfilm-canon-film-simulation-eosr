@@ -138,6 +138,12 @@ void fos_dev_jpeg(struct fos_dev *d, const char *path);
  * the memory, the next size down is made, to the screen's print alone:
  * fos_dev_made says which once the first step is through */
 void fos_dev_big(struct fos_dev *d, int size, const char *zoom);
+#ifdef FOS_FULL
+/* a computer's build only (desk/mfdark): every pixel of the sensor, the colours each lacks
+ * demosaiced (Malvar-He-Cutler), the rest of the print as Large has it. Not one of the
+ * camera's FOS_SIZES, so its darkroom never offers it */
+#define FOS_SIZE_F FOS_SIZES
+#endif
 int  fos_dev_made(const struct fos_dev *d, int *w, int *h);     /* FOS_SIZE_*, and the JPEG's size */
 /* the date in the corner of the print, from when (before the first step) */
 void fos_dev_stamp(struct fos_dev *d, int on);

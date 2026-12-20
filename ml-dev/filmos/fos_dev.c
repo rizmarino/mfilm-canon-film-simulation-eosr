@@ -323,6 +323,9 @@ enum { ST_OPEN, ST_DECODE, ST_KEY, ST_EXPOSE, ST_GLOW, ST_FINISH, ST_JPEG, ST_QU
 
 #define BIG_BANDS   64                  /* a big print's sums are kept in pieces of a megabyte */
 #define BIG_ROWS    16                  /* its rows finished at a time: a row of JPEG blocks */
+#ifndef FOS_BIG_PIECE
+#define FOS_BIG_PIECE (1 << 20)         /* the most a piece takes; a computer's build (FOS_FULL) asks for more */
+#endif
 
 struct huff
 {
@@ -1255,7 +1258,12 @@ static void big_free(struct fos_dev *d)
  * one of blue to a print pixel: nothing to interpolate); _M: three by
  * three. 1 when its memory is there. */
 /* the sensor's pixels per print pixel each way at a size */
+#ifdef FOS_FULL
+/* FOS_SIZE_F (a computer's build only): every sensor pixel, its two missing colours demosaiced */
+static int big_bin(int size) { return size == FOS_SIZE_F ? 1 : size == FOS_SIZE_L ? 2 : 3; }
+#else
 static int big_bin(int size) { return size == FOS_SIZE_L ? 2 : 3; }
+#endif
 
 /* the width of the big print the sensor's pixels f by f come to, in the print's own orientation:
  * what the grain's strength is measured against, so the two are read from one expression (#188) */
@@ -1278,7 +1286,7 @@ static int big_setup(struct fos_dev *d, int size)
     /* The sums in pieces of a megabyte at most: Magic Lantern gives those
      * straight from the camera's picture memory, where for a bigger block
      * it first takes all of that memory to see what is there. */
-    int per = ((1 << 20) - 64) / (bw * 6);                  /* rows in a piece */
+    int per = (FOS_BIG_PIECE - 64) / (bw * 6);              /* rows in a piece */
     if (per < 1) per = 1;
     int nb = (bh + per - 1) / per;
     if (nb > BIG_BANDS) return 0;
@@ -1382,6 +1390,90 @@ static int big_setup(struct fos_dev *d, int size)
     crumb(d, "big print memory taken");
     return 1;
 }
+
+#ifdef FOS_FULL
+/* FOS_SIZE_F: the big print's sums hold one sample a pixel, in its own colour's place (big_row at
+ * one to one). The two colours each pixel lacks are filled in here, once the RAW is read, with
+ * Malvar, He and Cutler's gradient-corrected linear demosaic (ICASSP 2004: 5 x 5 kernels, weights
+ * below x 16), the frame's edges mirrored. Green goes in twice over, as the binned prints hold two
+ * greens a pixel, and every count is made 1, so expose_cam's means (n0 1, n1 2, n2 1) stay as
+ * they are for the other sizes. A sensor's grid stays a 2 x 2 one through the print's flips and
+ * turns, so its colours are read off the print's first four pixels. */
+static int big_cfa_raw(const uint16_t *map, int n, int v)
+{
+    for (int i = 0; i < n; i++)
+        if (map[i] == v) return i;
+    return 0;
+}
+
+static void big_demosaic(struct fos_dev *d)
+{
+    const int W = d->bw, H = d->bh, P = W + 4;
+    if (W < 4 || H < 4) return;
+    int t0 = fos_port_ms();
+    int cfa[2][2];
+    for (int py = 0; py < 2; py++)
+        for (int px = 0; px < 2; px++)
+        {
+            int ry, rx;
+            if (d->rows_axis_x) { ry = big_cfa_raw(d->brmap, d->raw_h, px); rx = big_cfa_raw(d->bcmap, d->raw_w, py); }
+            else { ry = big_cfa_raw(d->brmap, d->raw_h, py); rx = big_cfa_raw(d->bcmap, d->raw_w, px); }
+            cfa[py][px] = ((ry ^ d->rphase) & 1) + (rx & 1);
+        }
+    uint16_t *ring = fos_port_alloc(5 * P * 2);
+    if (!ring) { fos_port_log("dev: no memory to demosaic the full print"); return; }
+    /* row r's own samples into its ring row, two mirrored pixels at each end */
+    #define DM_LOAD(r) do { uint16_t *q_ = ring + ((r) % 5) * P + 2; const uint16_t *s_ = d->brow[r]; \
+        const int *c_ = cfa[(r) & 1]; for (int x_ = 0; x_ < W; x_++) q_[x_] = s_[3 * x_ + c_[x_ & 1]]; \
+        q_[-1] = q_[1]; q_[-2] = q_[2]; q_[W] = q_[W - 2]; q_[W + 1] = q_[W - 3]; } while (0)
+    #define DM_ROW(r) (ring + ((r) < 0 ? -(r) : (r) >= H ? 2 * (H - 1) - (r) : (r)) % 5 * P + 2)
+    DM_LOAD(0); DM_LOAD(1);
+    const int top = ((1 << d->bits) - 1) >> d->bshift;
+    for (int y = 0; y < H; y++)
+    {
+        if (y + 2 < H) DM_LOAD(y + 2);
+        const uint16_t *m2 = DM_ROW(y - 2), *m1 = DM_ROW(y - 1), *m0 = DM_ROW(y), *p1 = DM_ROW(y + 1), *p2 = DM_ROW(y + 2);
+        uint16_t *o = d->brow[y];
+        const int *c = cfa[y & 1];
+        for (int x = 0; x < W; x++, o += 3)
+        {
+            const int own = c[x & 1], v = m0[x];
+            const int orth1 = m0[x - 1] + m0[x + 1] + m1[x] + p1[x];
+            const int orth2 = m0[x - 2] + m0[x + 2] + m2[x] + p2[x];
+            const int diag = m1[x - 1] + m1[x + 1] + p1[x - 1] + p1[x + 1];
+            int ch[3];
+            ch[own] = v;
+            if (own == 1)
+            {
+                /* green: the colour beside it along the row, and the one above and below */
+                const int hc = c[(x + 1) & 1], vc = 2 - hc;
+                const int h1 = m0[x - 1] + m0[x + 1], v1 = m1[x] + p1[x];
+                const int h2 = m0[x - 2] + m0[x + 2], v2 = m2[x] + p2[x];
+                ch[hc] = (10 * v + 8 * h1 - 2 * h2 - 2 * diag + v2 + 8) >> 4;
+                ch[vc] = (10 * v + 8 * v1 - 2 * v2 - 2 * diag + h2 + 8) >> 4;
+            }
+            else
+            {
+                ch[1] = (8 * v + 4 * orth1 - 2 * orth2 + 8) >> 4;
+                ch[2 - own] = (12 * v + 4 * diag - 3 * orth2 + 8) >> 4;
+            }
+            for (int k = 0; k < 3; k++) ch[k] = ch[k] < 0 ? 0 : ch[k] > top ? top : ch[k];
+            o[0] = (uint16_t) ch[0];
+            o[1] = (uint16_t) (2 * ch[1] > 65535 ? 65535 : 2 * ch[1]);
+            o[2] = (uint16_t) ch[2];
+        }
+    }
+    #undef DM_LOAD
+    #undef DM_ROW
+    fos_port_free(ring);
+    const int line = W > H ? W : H;
+    for (int i = 0; i < line; i++) d->bne_r[i] = d->bno_r[i] = d->bne_c[i] = d->bno_c[i] = 1;
+    char msg[96];
+    snprintf(msg, sizeof(msg), "dev: demosaiced %d x %d (grid %d%d%d%d) in %d ms", W, H, cfa[0][0], cfa[0][1], cfa[1][0],
+             cfa[1][1], fos_port_ms() - t0);
+    fos_port_log(msg);
+}
+#endif
 
 /* ---- decoding */
 
@@ -2338,7 +2430,11 @@ void fos_dev_jpeg(struct fos_dev *d, const char *path)
 void fos_dev_big(struct fos_dev *d, int size, const char *zoom)
 {
     if (!d) return;
+#ifdef FOS_FULL
+    d->want_big = size < FOS_SIZE_S ? FOS_SIZE_S : size > FOS_SIZE_F ? FOS_SIZE_F : size;
+#else
     d->want_big = size < FOS_SIZE_S ? FOS_SIZE_S : size > FOS_SIZE_L ? FOS_SIZE_L : size;
+#endif
     snprintf(d->zoom, sizeof(d->zoom), "%s", zoom ? zoom : "");
 }
 
@@ -3700,6 +3796,9 @@ static int dev_step(struct fos_dev *d, int budget_ms)
                 {
                     crumb(d, "decoded, closing the CR3");
                     if (d->big) big_guards(d, "after decoding");
+#ifdef FOS_FULL
+                    if (d->big == 1) big_demosaic(d);
+#endif
                     fos_port_close(d->f);
                     d->f = 0;
                     fos_port_free(d->buf); d->buf = 0;
