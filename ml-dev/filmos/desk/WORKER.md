@@ -11,8 +11,8 @@ mfdark --list-json [-o DIR] [-f FILM] CARD                 # the same, as one JS
 mfdark --worker [-r N]... [-n N]... [-s SIZE] [...] CARD   # develop; events while it works
 ```
 
-`--list-json` writes one document (one line): `{"mfdark": version, "proto", "card", "films": [film...],
-"rolls": [roll...]}` with the same film and roll objects as the events below; warnings and errors go
+`--list-json` writes one document (one line): `{"mfdark": version, "proto", "card", "tables",
+"films_file", "films_file_ok", "films": [film...], "rolls": [roll...]}` with the same film and roll objects as the events below; warnings and errors go
 to stderr as plain text (exit 1 on a fatal one, nothing on stdout). It is what the GUI's roll list
 (`mfdark-gui/src/rolls.rs`, `LIST_ARGS`) runs.
 
@@ -38,9 +38,18 @@ be ignored: `proto` goes up only when a field changes meaning.
 
 | ev | fields |
 |---|---|
-| `film` | `index`, `key`, `brand`, `name`, `process`, `shortname`, `iso`: every film of this build and the card's FOSFILMS.BIN, for "develop as" |
+| `film` | `index`, `key`, `brand`, `name`, `process`, `shortname`, `iso`, `table`: every film of this build and the card's FOSFILMS.BIN, for "develop as" |
 | `roll` | below, one per roll, oldest first (sort as you like) |
-| `end` | `rolls` (how many) |
+| `end` | `rolls` (how many), `tables`, `films_file`, `films_file_ok` |
+
+`table` is the film's colour table (`LOOKnn.LUT`, nn = `index`) in the tables folder: `ok` (there and
+made for this film's look), `stale` (made for another version of the film: its frames would fail
+"no colour table"), `missing`, or `bad` (not a table, or cut short). Nothing is developed to find
+out. `tables` is the folder looked in (`-t`, else CARD/ML/DARKROOM); `films_file?` the
+FOSFILMS.BIN read (`-m`, else the card's; null: none, the built-in films only) and `films_file_ok`
+whether it read (false: not a film file this mfdark knows, e.g. another version's; the built-in
+films only). A card from an older M-Film shows as some `stale` tables: `-t` / `-m` at a newer
+kit's `ML/DARKROOM` and `ML/data/FOSFILMS.BIN` develop it without touching the card.
 
 `roll`: `number`, `film` (the log's key), `gone` (that film isn't in this build), `film_brand?`,
 `film_name?`, `exposures`, `shot` (highest frame number logged), `logged`, `raws` (RAW files found),

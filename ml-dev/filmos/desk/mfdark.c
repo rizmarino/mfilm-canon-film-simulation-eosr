@@ -688,6 +688,19 @@ static void film_fields(int i)
     jstr("process", f->process);
     jstr("shortname", f->shortname);
     jint("iso", f->box_iso);
+    /* its colour table (LOOKnn.LUT in -t): developing without one fails "no colour table" */
+    int t = fos_dev_table_state(i);
+    jstr("table", t == 1 ? "ok" : t == -1 ? "stale" : t == -2 ? "bad" : "missing");
+}
+
+/* where the tables and films came from (the end of -l, and --list-json's document) */
+static char tables_dir[1300], films_from[1300];
+static int films_loaded;
+static void source_fields(void)
+{
+    jstr("tables", tables_dir);
+    jstr("films_file", films_from[0] ? films_from : 0);
+    jbool("films_file_ok", films_loaded);
 }
 
 static void roll_fields(const struct roll *r, const char *out, const char *film_key)
@@ -766,6 +779,7 @@ static void list_json(const char *out, const char *film_key, int doc)
         for (int i = 0; i < nrolls; i++) { jbegin("roll"); roll_fields(&rolls[i], out, film_key); jend(); }
         jbegin("end");
         jint("rolls", nrolls);
+        source_fields();
         jend();
         return;
     }
@@ -774,6 +788,7 @@ static void list_json(const char *out, const char *film_key, int doc)
     jstr("mfdark", MFILM_VERSION);
     jint("proto", WORKER_PROTO);
     jstr("card", card_root);
+    source_fields();
     jarr("films");
     jflush();
     for (int i = 0; i < fos_nfilms; i++) { jobj(); film_fields(i); jobj_end(); jflush(); }
@@ -943,12 +958,15 @@ int main(int argc, char **argv)
             if (file_exists(films_path)) films_file = films_path;
         }
     }
-    if (films_file) load_films(films_file);
+    if (films_file)
+    {
+        snprintf(films_from, sizeof(films_from), "%s", films_file);
+        films_loaded = load_films(films_file);
+    }
     else say(0, "mfdark: no FOSFILMS.BIN on the card (-m): the built-in films only");
-    char tdir[1300];
-    snprintf(tdir, sizeof(tdir), "%s", tables ? tables : "");
-    if (!tables) snprintf(tdir, sizeof(tdir), "%sML/DARKROOM", card_root);
-    fos_dev_cache(tdir);
+    snprintf(tables_dir, sizeof(tables_dir), "%s", tables ? tables : "");
+    if (!tables) snprintf(tables_dir, sizeof(tables_dir), "%sML/DARKROOM", card_root);
+    fos_dev_cache(tables_dir);
 
     if (scan_card() < 0) return 1;
     if (!nrolls) { say(1, "mfdark: no roll logs (DCIM/*/ROLL_nnn.TXT) on %s", card_root); return 1; }

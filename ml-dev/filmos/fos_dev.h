@@ -152,6 +152,9 @@ void fos_dev_big(struct fos_dev *d, int size, const char *zoom);
  * demosaiced (Malvar-He-Cutler), the rest of the print as Large has it. Not one of the
  * camera's FOS_SIZES, so its darkroom never offers it */
 #define FOS_SIZE_F FOS_SIZES
+/* the film's table in fos_dev_cache's folder: 1 made for its look, -1 for another look, 0 no
+ * file, -2 not a table (mfdark --list-json's "table") */
+int fos_dev_table_state(int film);
 #endif
 int  fos_dev_made(const struct fos_dev *d, int *w, int *h);     /* FOS_SIZE_*, and the JPEG's size */
 /* the date in the corner of the print, from when (before the first step) */

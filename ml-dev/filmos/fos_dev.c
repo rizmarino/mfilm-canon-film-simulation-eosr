@@ -4518,3 +4518,23 @@ int fos_dev_preview(const struct fos_dev *d, uint8_t *lum, int w, int h)
     }
     return 1;
 }
+
+#ifdef FOS_FULL
+/* A computer's build only (mfdark --list-json): the film's table in the table folder, without
+ * developing anything. 1: there, whole, and made for this film's look; -1: made for another look
+ * (another version of the film: develop says "no colour table"); 0: no file; -2: not a table, or
+ * cut short. The camera only finds out when it develops (table_load) */
+int fos_dev_table_state(int film)
+{
+    if (film < 0 || film >= fos_nfilms) return 0;
+    void *fp = lut_file(film, 0);
+    if (!fp) return 0;
+    uint8_t h[8], buf[4096];
+    int head = fos_port_read(fp, h, 8) == 8 && !memcmp(h, "FOL1", 4), got = 0, n;
+    int same = head && u32le(h + 4) == look_hash(fos_look_of(fos_films[film].key));
+    while (head && (n = fos_port_read(fp, buf, sizeof(buf))) > 0) got += n;
+    fos_port_close(fp);
+    if (!head || got < NGRID * 3) return -2;
+    return same ? 1 : -1;
+}
+#endif
