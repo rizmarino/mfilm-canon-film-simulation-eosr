@@ -20,6 +20,7 @@ mfdark -r 7 -s large -f velvia50 -o ~/Pictures/rolls /media/$USER/EOS_DIGITAL
 |---|---|
 | `-l` | list the rolls and stop |
 | `-r N` | only roll N (repeat for more) |
+| `-n N` | only frame N of those rolls (repeat for more); the contact sheet keeps the others' prints |
 | `-s small\|medium\|large\|full` | print size, default `full` |
 | `-f FILM` | develop as another film (its key: `portra400`, `velvia50`, `hp5` ...) |
 | `-o DIR` | where the prints go (default `M-Film prints`); never the card |
@@ -29,6 +30,8 @@ mfdark -r 7 -s large -f velvia50 -o ~/Pictures/rolls /media/$USER/EOS_DIGITAL
 | `-d` | date stamp on the prints |
 | `-F` | develop frames again whose JPEG is already there |
 | `-v` | the darkroom's log on the terminal too |
+| `--worker` | for a program driving mfdark (the GUI): JSON lines on stdout (rolls, progress, stage, latent image, errors), same prints byte for byte: [WORKER.md](WORKER.md) |
+| `--list-json` | the rolls (and films) as one JSON document, for the GUI's roll list: [WORKER.md](WORKER.md) |
 
 ## Sizes
 
