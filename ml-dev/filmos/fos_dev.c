@@ -3311,6 +3311,148 @@ static FOS_HOT __attribute__((noinline)) void finish_grain(uint8_t *o, int n, un
     }
 }
 
+#ifdef FOS_FULL
+/* --- the grain of a clump wider than the tap table reaches (a computer's build only).
+ *
+ * At Full the print is twice Large's width, so a stock's clump is twice as wide too: up to 2.1
+ * pixels on the R (CineStill 800T), past GRAIN_CLUMP_MAX. Rather than cap it, a kernel is designed
+ * for the clump the stock asks for, to the same self-similar shape the tap table was fitted to
+ * (rho = 0.65, 0.24, 0.09, 0.04 at u = lag / clump 1 to 4, log-linear between, which is how the
+ * table itself reads), by spectral factorisation: the square root of the shape's spectrum, back.
+ * It is drawn as the plate and finish_grain draw, from draw() with the frame's seed, one shared
+ * field and one a colour, and paid back for its spread and weighted by the tone as they are: the
+ * same grain at a width the camera never prints. Rows come in order, so each draw row is spread
+ * along once and kept in a ring of 2R + 1 rows for the spread down. --- */
+#define WIDE_N      128                 /* the design's period: lags to 64, far past any clump's tail */
+#define WIDE_R_MAX  16
+
+static struct
+{
+    unsigned seed;
+    int bw, nf, R, sigma256, y_next;
+    int32_t k[WIDE_R_MAX + 1];          /* the kernel, 1/4096, from the centre out */
+    int32_t *rows;                      /* (2R + 1) x nf rows of bw, the draws spread along the row */
+    int32_t *line;                      /* one row of draws, R either side */
+} wg;
+
+static float wide_shape(float u)
+{
+    static const float lr[5] = { 0.0f, -0.43078292f, -1.42711636f, -2.40794561f, -3.21887582f };   /* ln 1 .65 .24 .09 .04 */
+    if (u < 0) u = -u;
+    if (u >= 4.0f) return expf(lr[4] + (lr[4] - lr[3]) * (u - 4.0f));
+    int i = (int) u;
+    return expf(lr[i] + (lr[i + 1] - lr[i]) * (u - (float) i));
+}
+
+/* the kernel for a clump of sigma pixels into k[0..R], 1/4096 summing to 4096 both ways; R */
+static int wide_design(float sigma, int32_t *k)
+{
+    static float r[WIDE_N], s[WIDE_N], kk[WIDE_N / 2 + 1];
+    const float tau = 6.28318531f / WIDE_N;
+    for (int n = 0; n < WIDE_N; n++) r[n] = wide_shape((float) (n <= WIDE_N / 2 ? n : WIDE_N - n) / sigma);
+    for (int m = 0; m < WIDE_N; m++)
+    {
+        double a = 0;
+        for (int n = 0; n < WIDE_N; n++) a += r[n] * cos(tau * (float) ((m * n) % WIDE_N));
+        s[m] = a > 0 ? sqrtf((float) a) : 0.0f;
+    }
+    for (int n = 0; n <= WIDE_N / 2; n++)
+    {
+        double a = 0;
+        for (int m = 0; m < WIDE_N; m++) a += s[m] * cos(tau * (float) ((m * n) % WIDE_N));
+        kk[n] = (float) (a / WIDE_N);
+    }
+    /* as far as the kernel holds anything: two taps in a row under 0.3% of the centre end it */
+    int R = 1;
+    while (R < WIDE_R_MAX && (fabsf(kk[R + 1]) > 0.003f * kk[0] || fabsf(kk[R + 2]) > 0.003f * kk[0])) R++;
+    float sum = kk[0];
+    for (int i = 1; i <= R; i++) sum += 2 * kk[i];
+    int tot = 0;
+    for (int i = 1; i <= R; i++) { k[i] = (int32_t) lrintf(4096.0f * kk[i] / sum); tot += 2 * k[i]; }
+    k[0] = 4096 - tot;
+    return R;
+}
+
+/* row y of the draws spread along, field f, into ring slot `slot` */
+static void wide_row(int y, int f, int slot)
+{
+    const int bw = wg.bw, R = wg.R;
+    int32_t *ln = wg.line, *out = wg.rows + ((size_t) slot * wg.nf + f) * bw;
+    for (int x = -R; x < bw + R; x++) ln[x + R] = (int16_t) draw(wg.seed, x, y, f);
+    for (int x = 0; x < bw; x++)
+    {
+        const int32_t *c = ln + x + R;
+        int32_t h = wg.k[0] * c[0];
+        for (int i = 1; i <= R; i++) h += wg.k[i] * (c[-i] + c[i]);
+        out[x] = h >> 12;
+    }
+}
+
+/* the grain on row y of a Full print, rgb bw pixels; 0 (nothing done) where the table's clump
+ * holds the stock's, or the memory isn't there: the camera's way then */
+static int wide_grain(const struct fos_dev *d, const struct fos_look *L, uint8_t *rgb, int bw, int y)
+{
+    float sigma = L->grain_size * (float) bw / (float) grain_ref(d);
+    if (d->big != 1 || sigma <= GRAIN_CLUMP_MAX) return 0;
+    const int nf = L->mono ? 1 : 4, s256 = (int) (256.0f * sigma + 0.5f);
+    if (!wg.rows || wg.seed != d->seed || wg.bw != bw || wg.nf != nf || wg.sigma256 != s256 || wg.y_next != y)
+    {
+        int32_t k[WIDE_R_MAX + 1];
+        int R = wide_design(sigma, k);
+        fos_port_free(wg.rows); fos_port_free(wg.line);
+        wg.rows = fos_port_alloc((2 * R + 1) * nf * bw * (int) sizeof(int32_t));
+        wg.line = fos_port_alloc((bw + 2 * R) * (int) sizeof(int32_t));
+        if (!wg.rows || !wg.line)
+        {
+            fos_port_free(wg.rows); fos_port_free(wg.line);
+            wg.rows = wg.line = 0;
+            return 0;
+        }
+        memcpy(wg.k, k, sizeof(k));
+        wg.seed = d->seed; wg.bw = bw; wg.nf = nf; wg.R = R; wg.sigma256 = s256;
+        for (int j = y - R; j < y + R; j++)
+            for (int f = 0; f < nf; f++) wide_row(j, f, (j % (2 * R + 1) + 2 * R + 1) % (2 * R + 1));
+        if (y == 0)
+        {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "dev: grain clump %.2f px, past the table's %.1f: a %d-tap kernel (%d %d %d %d ...)", sigma,
+                     GRAIN_CLUMP_MAX, 2 * R + 1, k[0], k[1], k[2], k[3]);
+            fos_port_log(msg);
+        }
+    }
+    const int R = wg.R, ring = 2 * R + 1;
+    for (int f = 0; f < nf; f++) wide_row(y + R, f, (y + R) % ring);
+    wg.y_next = y + 1;
+    /* the strength as grain_strength has it: the stock's, the lab's normal, the spread paid back */
+    float ksq = 0;
+    for (int i = -R; i <= R; i++) { float q = wg.k[i < 0 ? -i : i] / 4096.0f; ksq += q * q; }
+    const int grain = (int) (L->grain * 255 * GRAIN_GAIN * 256 / ksq) * grain_resolve(bw, grain_half_w(d->crop_w, d->crop_h, d->rows_axis_x)) >> 8;
+    if (!grain) return 1;
+    const int32_t *rowp[2 * WIDE_R_MAX + 1][4];
+    for (int j = -R; j <= R; j++)
+        for (int f = 0; f < nf; f++) rowp[j + R][f] = wg.rows + ((size_t) (((y + j) % ring + ring) % ring) * nf + f) * bw;
+    uint8_t *o = rgb;
+    for (int x = 0; x < bw; x++, o += 3)
+    {
+        int kf[4];
+        for (int f = 0; f < nf; f++)
+        {
+            int32_t v = wg.k[0] * rowp[R][f][x];
+            for (int j = 1; j <= R; j++) v += wg.k[j] * (rowp[R - j][f][x] + rowp[R + j][f][x]);
+            kf[f] = v >> 12;
+        }
+        const int l = (o[0] * 54 + o[1] * 183 + o[2] * 19) >> 8, wgt = grain_weight(l);
+        for (int ch = 0; ch < 3; ch++)
+        {
+            int shared = L->mono ? kf[0] : (kf[0] * 887 + kf[ch + 1] * 512) >> 10;
+            int v = o[ch] + (int) (((long) shared * grain >> 15) * wgt >> 16);
+            o[ch] = (uint8_t) (v < 0 ? 0 : v > 255 ? 255 : v);
+        }
+    }
+    return 1;
+}
+#endif
+
 #ifdef FOS_DEV_TEST
 /* the look's clump on a print w pixels wide, against the frame's short side ref, 1/256 of a
  * pixel, for graintest */
@@ -3609,10 +3751,15 @@ static FOS_HOT __attribute__((noinline)) void big_finish(struct fos_dev *d, int 
     finish_pos(d->blin, d->bcam, bw, 4096 - d->bvig_y[y], d->bvig_x, d->glow ? grow : 0, d->bgx, d->bfx, hal,
                (int) (L->hal_thr * 4096));
     finish_lut(d->bcam, rgb, bw);
+#ifdef FOS_FULL
+    if (!wide_grain(d, L, rgb, bw, y))
+#endif
+    {
     int c = grain_clump(L, bw, grain_ref(d)), q3, q2, q1, q0;
     grain_taps(c, &q3, &q2, &q1, &q0);
     int grain = grain_strength(L->grain, bw, grain_half_w(d->crop_w, d->crop_h, d->rows_axis_x), q3, q2, q1, q0);
     if (grain) finish_grain(rgb, bw, d->seed, grain, L->mono, 0, y, q3, q2, q1, q0);
+    }
     stamp_row(d->smask[1], d->sm_w[1], d->sm_h[1], rgb, bw, d->bh, y);
 }
 

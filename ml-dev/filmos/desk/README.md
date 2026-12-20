@@ -43,10 +43,10 @@ Full takes about 4 s and 190 MB a frame on an i5 NUC, four frames at once.
 
 ## Known limits
 
-- The grain's clump is capped at 1.5 pixels (`GRAIN_CLUMP_MAX`, as far as the fitted tap table
-  reaches). At Full that caps the coarsest stocks (grain size above 1.0: CineStill 800T, Gold 200,
-  Superia 400 ...), so their grain comes out a little finer than its scale says. Medium and Large
-  are unaffected.
+- At Full, a stock whose clump is wider than the camera's tap table reaches (1.5 px: CineStill 800T,
+  HP5, Gold 200 ...) gets its grain from a kernel designed for that clump, to the shape the table was
+  fitted to (`wide_grain` in fos_dev.c, `FOS_FULL` only). It measures as Large's grain at twice the
+  width, and takes about twice as long to develop (8 s a frame against 4).
 - The tables have to match this build's films: a card from an older M-Film build may say
   "no colour table" (`darkroom.log` names the file). Use `-t` and `-m` with a kit's `ML/DARKROOM` and
   `ML/data/FOSFILMS.BIN` from the same version as this source.
