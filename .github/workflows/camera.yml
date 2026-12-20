@@ -73,7 +73,7 @@ jobs:
   # the problem rolls, the broken RAWs and the sample RAW again, with the simulator and devtest built
   # with AddressSanitizer and UndefinedBehaviorSanitizer (cardtest.sh --sanitize): a read or write
   # outside what the darkroom has, an int running over, a float no int holds or memory never given
-  # back fails it, as a wrong line does
+  # back fails it, as a wrong line does. And graintest, the plate's own checks, the same way
   darkroom-sanitizers:
     runs-on: ubuntu-24.04
     name: darkroom (sanitizers)
@@ -90,15 +90,18 @@ jobs:
       - name: Python for the film tables
         run: python -m pip install -q numpy
       - name: Build the simulator and devtest with ASan and UBSan
-        run: make -C ml-dev/filmos/sim out/sim-san out/devtest-san out/mkcr2 out/tables/TABLES.txt
+        run: make -C ml-dev/filmos/sim out/sim-san out/devtest-san out/graintest-san out/mkcr2 out/tables/TABLES.txt
       - name: Develop the problem rolls and the broken RAWs
         run: bash ml-dev/filmos/sim/cardtest.sh --sanitize
+      # the grain's plate at every size graintest asks for, and with no room for it, as on the camera
+      - name: The grain the darkroom draws
+        run: ml-dev/filmos/sim/out/graintest-san
 
   camera:
     strategy:
       fail-fast: false
       matrix:
-        platform: [EOSM.202, 5D2.212, 5D3.113, 5D3.123, 6D.116, 50D.109, 60D.111, 70D.112, 100D.101, 500D.111, 550D.109, 600D.102, 650D.104, 700D.115, 1100D.105, 1300D.110, EOSM2.103]  # from ml-dev/cameras.txt
+        platform: [EOSM.202, 5D2.212, 5D3.113, 5D3.123, 6D.116, 50D.109, 60D.111, 70D.112, 100D.101, 500D.111, 550D.109, 600D.102, 650D.104, 700D.115, 1100D.105, 1200D.102, 1300D.110, EOSM2.103]  # from ml-dev/cameras.txt
     runs-on: ubuntu-24.04
     name: camera ${{ matrix.platform }}
     steps:
@@ -115,16 +118,18 @@ jobs:
           git -C "$HOME/ml/magiclantern_simplified" checkout -q ed3e7c0dfacfdeaf3349dee73edf9e3621217462
           arm-none-eabi-gcc --version | head -1
       - name: Build
-        # the film OS as a module (ML/modules/filmos.mo, loaded after boot): on every camera since 0.2
-        run: bash ml-dev/build_fork.sh ${{ matrix.platform }}
+        # the film OS as a module (ML/modules/filmos.mo, loaded after boot) on every camera since 0.2, but the
+        # EOS M: from 0.3.0 its zip is M-Film Core (ML cut down to what M-Film uses, the film OS built in)
+        run: bash ml-dev/build_fork.sh ${{ matrix.platform }} ${{ matrix.platform == 'EOSM.202' && '--core' || '' }}
       - name: Zip
+        id: zip
         run: |
           p=${{ matrix.platform }}
-          if [ "$p" = EOSM.202 ]; then d=ml-dev/out/fork; else d=ml-dev/out/fork-$p; fi
+          if [ "$p" = EOSM.202 ]; then d=ml-dev/out/fork-$p-core; else d=ml-dev/out/fork-$p; fi
           cp ml-dev/CAMERA-README.txt "$d/M-FILM-README.txt"
           # the licence and the notices travel with the binaries (GPL-2.0 section 1; the credit and the
           # CC BY-SA 4.0 notice of Pat David's tables, which 53 of the colour tables in ML/ are made from,
-          # and Film-Luts' own MIT notice; spektrafilm's licence, unchanged, and what M-Film changed, for the 9
+          # and Film-Luts' own MIT notice; spektrafilm's licence, unchanged, and what M-Film changed, for the 20
           # tables rendered from it, as that licence asks)
           cp LICENSE "$d/LICENSE.txt"
           cp THIRD_PARTY.md "$d/THIRD_PARTY.txt"
@@ -132,14 +137,17 @@ jobs:
           cp ml-dev/films/spektra/CHANGELOG.txt "$d/SPEKTRAFILM_CHANGELOG.txt"
           # the 1300D has no ML-SETUP.FIR: it is set up from a computer with mlinstall, which its zip carries
           if [ "$p" = 1300D.110 ]; then bash ml-dev/tools/mlinstall.sh "$d/mlinstall-for-your-computer"; fi
-          # the zip's name says which M-Film it is (VERSION), so two downloads can't be mixed up
-          v=$(tr -d ' \r\n' < VERSION)
-          (cd "$d" && zip -qr "$GITHUB_WORKSPACE/M-Film-$v-camera-$p.zip" .)
-          ls -la M-Film-$v-camera-$p.zip
+          # the zip's name says which camera and firmware it's for, which M-Film it is (VERSION), so two
+          # downloads can't be mixed up, and _BETA if cameras.txt has the camera as testing or issues:
+          # mfilm-eosm-202-0.2.5.zip, mfilm-eosm2-103-0.2.5_BETA.zip (ml-dev/tools/zipname.py)
+          z=$(python ml-dev/tools/zipname.py camera "$p")
+          (cd "$d" && zip -qr "$GITHUB_WORKSPACE/$z" .)
+          ls -la "$z"
+          echo "zip=$z" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: M-Film-camera-${{ matrix.platform }}
-          path: M-Film-*-camera-${{ matrix.platform }}.zip
+          path: ${{ steps.zip.outputs.zip }}
           if-no-files-found: error
       # every film's colour table and the list of them (file, film, source, SHA-256), for the desktop
       # darkroom: the same bytes as in every zip's ML/DARKROOM, so both develop with the same tables.
@@ -148,19 +156,19 @@ jobs:
         if: ${{ matrix.platform == 'EOSM.202' }}
         run: |
           mkdir tables
-          cp ml-dev/out/fork/ML/DARKROOM/LOOK*.LUT ml-dev/out/TABLES.txt tables/
+          cp ml-dev/out/fork-EOSM.202-core/ML/DARKROOM/LOOK*.LUT ml-dev/out/TABLES.txt tables/
           cp LICENSE tables/LICENSE.txt
           cp THIRD_PARTY.md tables/THIRD_PARTY.txt
           cp ml-dev/films/spektra/SPEKTRAFILM_LICENSE.txt tables/SPEKTRAFILM_LICENSE.txt
           cp ml-dev/films/spektra/CHANGELOG.txt tables/SPEKTRAFILM_CHANGELOG.txt
-          v=$(tr -d ' \r\n' < VERSION)
-          (cd tables && sha256sum LOOK*.LUT > SHA256SUMS && zip -qr "$GITHUB_WORKSPACE/M-Film-$v-tables.zip" .)
-          ls -la M-Film-$v-tables.zip
+          z=$(python ml-dev/tools/zipname.py tables)            # mfilm-0.2.5-tables.zip
+          (cd tables && sha256sum LOOK*.LUT > SHA256SUMS && zip -qr "$GITHUB_WORKSPACE/$z" .)
+          ls -la "$z"
       - uses: actions/upload-artifact@v4
         if: ${{ matrix.platform == 'EOSM.202' }}
         with:
           name: M-Film-tables
-          path: M-Film-*-tables.zip
+          path: mfilm-*-tables.zip
           if-no-files-found: error
 
   # builds for testers, not for releases. Their artifacts are named test-..., which the release leaves out.
@@ -170,6 +178,17 @@ jobs:
       matrix:
         include:
           - { platform: 6D.116,   flags: --no-darkroom, suffix: -nodark }
+          # Flash probe (ml-dev/FLASH-PROBE.txt): the usual build, and Canon's flash properties logged to the
+          # card, for someone with a pop-up flash to find what tells that a flash is ready. Another camera is
+          # one more line. To be taken out once the flash symbol has its signal.
+          - { platform: 550D.109,  flags: --flash-probe, suffix: -flashprobe }
+          - { platform: 600D.102,  flags: --flash-probe, suffix: -flashprobe }
+          - { platform: 1100D.105, flags: --flash-probe, suffix: -flashprobe }
+          - { platform: 700D.115,  flags: --flash-probe, suffix: -flashprobe }
+          - { platform: 100D.101,  flags: --flash-probe, suffix: -flashprobe }
+          # Lens retract probe (ml-dev/RETRACT-PROBE.txt): M-Film Core, and the EF 50mm f/1.8 STM pulled in
+          # when the camera is turned off. Untried on a camera: only for someone who was told what it may do.
+          - { platform: EOSM.202,  flags: --retract-probe, suffix: -retract }
     runs-on: ubuntu-24.04
     name: camera ${{ matrix.platform }}${{ matrix.suffix }} (for testing)
     steps:
@@ -188,25 +207,29 @@ jobs:
       - name: Build
         run: bash ml-dev/build_fork.sh ${{ matrix.platform }} ${{ matrix.flags }}
       - name: Zip
+        id: zip
         run: |
           p=${{ matrix.platform }}
           d=ml-dev/out/fork-$p${{ matrix.suffix }}
           cp ml-dev/CAMERA-README.txt "$d/M-FILM-README.txt"
+          if [ "${{ matrix.suffix }}" = "-flashprobe" ]; then cp ml-dev/FLASH-PROBE.txt "$d/FLASH-PROBE.txt"; fi
+          if [ "${{ matrix.suffix }}" = "-retract" ]; then cp ml-dev/RETRACT-PROBE.txt "$d/RETRACT-PROBE.txt"; fi
           # the licence and the notices travel with the binaries (GPL-2.0 section 1; the credit and the
           # CC BY-SA 4.0 notice of Pat David's tables, which 53 of the colour tables in ML/ are made from,
-          # and Film-Luts' own MIT notice; spektrafilm's licence, unchanged, and what M-Film changed, for the 9
+          # and Film-Luts' own MIT notice; spektrafilm's licence, unchanged, and what M-Film changed, for the 20
           # tables rendered from it, as that licence asks)
           cp LICENSE "$d/LICENSE.txt"
           cp THIRD_PARTY.md "$d/THIRD_PARTY.txt"
           cp ml-dev/films/spektra/SPEKTRAFILM_LICENSE.txt "$d/SPEKTRAFILM_LICENSE.txt"
           cp ml-dev/films/spektra/CHANGELOG.txt "$d/SPEKTRAFILM_CHANGELOG.txt"
-          v=$(tr -d ' \r\n' < VERSION)
-          (cd "$d" && zip -qr "$GITHUB_WORKSPACE/M-Film-$v-camera-$p${{ matrix.suffix }}.zip" .)
-          ls -la M-Film-$v-camera-$p${{ matrix.suffix }}.zip
+          z=$(python ml-dev/tools/zipname.py camera "$p" "${{ matrix.suffix }}")   # mfilm-6d-116-0.2.5-nodark.zip
+          (cd "$d" && zip -qr "$GITHUB_WORKSPACE/$z" .)
+          ls -la "$z"
+          echo "zip=$z" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: test-M-Film-camera-${{ matrix.platform }}${{ matrix.suffix }}
-          path: M-Film-*-camera-${{ matrix.platform }}${{ matrix.suffix }}.zip
+          path: ${{ steps.zip.outputs.zip }}
           if-no-files-found: error
 
   release:
@@ -245,21 +268,22 @@ jobs:
           make_latest: true
           files: zips/*.zip
           body: |
-            **On the camera** (`M-Film-<version>-camera-<camera>.zip`): the Film OS with Magic Lantern. Unzip it onto the card
+            **On the camera** (`mfilm-<camera>-<firmware>-<version>.zip`, with `_BETA` on the cameras not yet tried, or with a known problem): the Film OS with Magic Lantern. Unzip it onto the card
             and run *Firmware ver.* → update once (see M-FILM-README.txt in the zip; the 1300D has no `ML-SETUP.FIR` and is
             set up from a computer instead, with mlinstall, which its zip carries; the EOS M2's zip has no `ML-SETUP.FIR` either,
             and for now it's for M2s that already start Magic Lantern: for both, see TESTING.md). How far testers have got on
             each camera, and what's still wrong, is in the README's camera table: see TESTING.md before you put it
             on a camera nobody has tried yet. Every zip has the in-camera darkroom. The film OS is a module on
-            every camera (ML/modules/filmos.mo, loaded after boot): one zip a camera.
+            every camera (ML/modules/filmos.mo, loaded after boot) but the EOS M, whose zip is M-Film Core: Magic
+            Lantern cut down to what M-Film uses, the film OS built in, no Magic Lantern menu. One zip a camera.
 
             ${{ steps.darkrooms.outputs.blurb }}
 
-            **The films' colour tables** (`M-Film-<version>-tables.zip`): every film's table as the cameras' zips carry them
+            **The films' colour tables** (`mfilm-<version>-tables.zip`): every film's table as the cameras' zips carry them
             in ML/DARKROOM, with a list of them and their checksums. Darkrooms reads the same files,
             so both give the same colour. You don't need this zip for a camera.
 
-            The colour tables of 53 films are adapted from film emulation tables by Pat David, and those of 9 are derived
+            The colour tables of 53 films are adapted from film emulation tables by Pat David, and those of 20 are derived
             from spektrafilm by Andrea Volpato; both are licensed CC BY-SA 4.0, not GPL-2.0: THIRD_PARTY.txt in every zip
             says which, what was changed and what you may do.
       # mfilm.app's install page serves the newest release's zips from the site itself (pages.yml, dl/).

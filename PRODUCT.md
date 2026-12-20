@@ -34,7 +34,7 @@ pack or filter app can show that.
 - The install guide (install.html) is followed step by step with the camera and card at hand; in Chrome,
   Edge and Opera on a computer it can write M-Film onto the card itself.
 - Downloads are pay what you want, $0 included, through Stripe; the zips are GitHub releases.
-- Darkrooms, the desktop developer, is a separate app (Windows, Mac): free for one roll a day, US$2.99 a month
+- Darkrooms, the desktop developer, is a separate app (Windows, Mac): free for two rolls a day, US$2.99 a month
   or US$14.99 once.
 
 ## Capabilities and Constraints
@@ -49,7 +49,7 @@ pack or filter app can show that.
 
 ## Brand Commitments
 
-- The M-Film logo (`site/img/mfilm.png`) and the M·FILM wordmark.
+- The M-Film logo (`site/assets/img/mfilm.png`) and the M·FILM wordmark.
 - The amber accent, `#eca834`, shared with the README and the camera.
 - The playable camera stays at the top of the home page.
 - Tagline: "Your Canon, shot like film."
@@ -57,7 +57,7 @@ pack or filter app can show that.
 ## Evidence on Hand
 
 - The playable camera and its film OS (canister art, shelf, darkroom, prints) in `site/fos/` after a build.
-- Camera backs for every body: `site/img/eosm-back.svg`, `site/img/backs/*.webp`.
+- Camera backs for every body: `site/assets/img/eosm-back.svg`, `site/assets/img/backs/*.webp`.
 - One RAW developed with every film (`fos/films/`, from `ml-dev/films/sample/SAMPLE.CR2`).
 - Darkrooms screenshots: `docs/images/app-*.jpg`, `fos/app/`.
 - The camera table and testers' notes (`ml-dev/cameras.txt`).

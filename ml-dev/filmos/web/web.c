@@ -5,7 +5,7 @@
  * Around them it plays the part of the camera: LiveView with the HUD over
  * it, the roll and its log, the keys that open the film OS.
  *
- * The page (site/js/camera.js) runs it. fos_port_sleep waits on the page
+ * The page (site/assets/sim/camera.js) runs it. fos_port_sleep waits on the page
  * (web.sleep, made to return later by Binaryen's Asyncify), so the film
  * OS's own loop runs as it does on the camera. The card is the page's
  * in-memory file system (WASI); the shutter writes a CR2 there (mkcr2.wasm,
@@ -31,7 +31,7 @@ IMPORT("log")     void web_log(const char *msg);
 IMPORT("clock")   void web_clock(char *buf, int size, int with_date);
 IMPORT("event")   void web_event(int what, int a, int b);  /* the page's own reactions */
 
-enum { EV_LOADED, EV_SHOT, EV_FINISHED, EV_REWOUND, EV_DEVELOPING, EV_WIND, EV_LV, EV_SCREEN };
+enum { EV_LOADED, EV_SHOT, EV_FINISHED, EV_REWOUND, EV_DEVELOPING, EV_WIND, EV_LV, EV_SCREEN, EV_CANON_MENU };
 
 void sim_fonts();
 void sim_films();
@@ -146,7 +146,7 @@ void fos_port_roll(struct fos_roll *r) { *r = roll; }
 
 /* ---------------------------------------------------------------- which camera
 
- * The page plays every camera M-Film runs on (site/js/bodies.js). What the
+ * The page plays every camera M-Film runs on (site/assets/sim/bodies.js). What the
  * film OS itself sees of the camera: its name, whether its screen swivels
  * (Settings > Screen orientation), whether Magic Lantern can set LiveView's
  * exposure simulation on it; and around it, whether it is a DSLR: no
@@ -374,7 +374,10 @@ static void open_ui(int open)
 static void lv_key(int k)
 {
     if (k & FK_RELEASE) return;
-    if (k == FK_HOME || k == FK_MENU) { open_req = FOS_OPEN_HOME; return; }
+    if (k == FK_HOME) { open_req = FOS_OPEN_HOME; return; }
+    /* MENU is Canon's on the camera (filmroll.c leaves it alone while shooting), so it doesn't open
+     * M-Film here either: the page says which button does */
+    if (k == FK_MENU) { web_event(EV_CANON_MENU, 0, 0); return; }
     if (k == FK_PLAY) { open_req = FOS_OPEN_PRINTS; return; }
     if (!roll.loaded)
     {

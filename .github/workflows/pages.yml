@@ -2,17 +2,19 @@ name: mfilm.app
 
 # The website (site/) on GitHub Pages, with the film OS built for the browser:
 # the same screens as the camera, compiled to WebAssembly (ml-dev/filmos/web).
-# Settings > Pages > Source must be "GitHub Actions"; the domain is site/CNAME.
+# Settings > Pages > Source must be "GitHub Actions"; the domain (mfilm.app) is set under Settings > Pages
+# (site/CNAME only records it: an Actions deploy reads the domain from Settings).
 on:
   push:
     branches: ["main"]
     # every file the site is made from (ml-dev/filmos/web/build.sh and sitedata.py read them)
     paths: ["site/**", "ml-dev/filmos/**", "ml-dev/films/**", "ml-dev/references/**", "ml-dev/cameras.txt",
-            "FILMS.md", "VERSION", "LICENSE", "THIRD_PARTY.md", "docs/films/**", "docs/images/**",
+            "ml-dev/tools/zipname*.py", "ml-dev/tools/sitemap.py", "FILMS.md", "VERSION", "LICENSE", "THIRD_PARTY.md", "docs/films/**", "docs/images/**",
             ".github/workflows/pages.yml"]
   pull_request:
     # ml-dev/films: the colour tables on the page's card come from there, and the check below develops with them
-    paths: ["site/**", "ml-dev/filmos/**", "ml-dev/films/**", "ml-dev/cameras.txt", ".github/workflows/pages.yml"]
+    paths: ["site/**", "ml-dev/filmos/**", "ml-dev/films/**", "ml-dev/cameras.txt", "ml-dev/tools/zipname*.py", "ml-dev/tools/sitemap.py",
+            ".github/workflows/pages.yml"]
   workflow_dispatch:
 
 permissions:
@@ -51,7 +53,13 @@ jobs:
         run: |
           tag=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 50 \
                   --json tagName,publishedAt -q '[.[] | select(.tagName | test("^v[0-9]"))] | sort_by(.publishedAt) | last | .tagName')
-          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p 'M-Film-*camera-*.zip' -D site/dl
+          # mfilm-<model>-<fw>-<version>[_BETA].zip from 0.2.5, M-Film-...camera-<platform>.zip before
+          # (ml-dev/tools/zipname.py); not the tables' zip, mfilm-<version>-tables.zip, which has no -<fw>-
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p 'mfilm-*-[0-9]*.zip' -p 'M-Film-*camera-*.zip' -D site/dl
+          rm -f site/dl/*tables.zip
+          # the first pattern also takes a test build's -nodark zip: dl.py leaves it out of index.json,
+          # and this keeps it off the site too, should one ever be on a release
+          rm -f site/dl/*-nodark*.zip
           python ml-dev/filmos/web/dl.py site/dl "$tag"
           du -sh site/dl
       # The page as a visitor uses it: a roll loaded, shot and developed in a headless browser (#143).
@@ -60,6 +68,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: The release zips' names, old and new, read the same here and on the page
+        run: python ml-dev/tools/zipnametest.py
       - name: The page shoots and develops a roll
         run: |
           npm install --no-save --no-package-lock --silent playwright@1.64.1
@@ -67,6 +77,11 @@ jobs:
           node ml-dev/filmos/web/pagetest.mjs site || { echo "once more"; node ml-dev/filmos/web/pagetest.mjs site; }
       - name: The install page writes a camera's zip onto a card
         run: node ml-dev/filmos/web/installtest.mjs site
+      - name: The page's text is all there, in English and in Thai
+        run: node ml-dev/filmos/web/i18ntest.mjs site
+      # every page, each family's install and try page, each film's page: for search engines (robots.txt names it)
+      - name: sitemap.xml
+        run: python ml-dev/tools/sitemap.py site
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

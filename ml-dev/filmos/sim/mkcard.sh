@@ -23,6 +23,10 @@ rm -rf "$CARD" && mkdir -p "$CARD/DCIM/100CANON" "$CARD/ML/DARKROOM"
 # every film's colour table, as the zip puts them on a real card: the darkroom makes none (#124)
 make -s out/tables/TABLES.txt >/dev/null
 cp out/tables/LOOK*.LUT "$CARD/ML/DARKROOM/"
+# the canister labels, as the zip puts them in ML/DATA
+mkdir -p "$CARD/ML/DATA" && cp ../cans/FOSCANS.BIN "$CARD/ML/DATA/"
+# the languages, as the zip puts them in ML/DATA/LANG (FOS_LANG=th ./out/sim ... shows the film OS in one)
+mkdir -p "$CARD/ML/DATA/LANG" && cp ../lang/pack/*.BIN "$CARD/ML/DATA/LANG/"
 DIR="$CARD/DCIM/100CANON"
 file=100
 photos=()
@@ -87,6 +91,9 @@ if [ "${1:-}" = "--problems" ]; then
     roll 7 ektar100  12 4 "2026-10-02 09:00" adobe
     rm "$DIR/_MG_0506.CR2"                                  # frame 2: deleted on the camera
     wrap_roll 8 gold200 "2026-10-03 09:00"
+    # a folder another device left on the card, 100DMCR6: Canon shot into it, the log is in 100CANON (#220)
+    roll 13 portra800 36 3 "2026-09-30 09:00" adobe
+    mkdir -p "$CARD/DCIM/100DMCR6" && mv "$DIR"/_MG_05{09,10,11}.CR2 "$CARD/DCIM/100DMCR6/"
 elif [ "${1:-}" = "--gone" ]; then
     # a roll shot on a film that has since left the shelf (the cinema print films, #126), and one that hasn't
     file=600

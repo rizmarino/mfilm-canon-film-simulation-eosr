@@ -46,7 +46,12 @@ void fos_film_color(const struct fos_look *f, const float lin[3], float out[3]);
  * (a bigger print's clumps wider, as on paper: the width over the frame's short side) */
 int  fos_dev_test_grain_clump(const struct fos_look *f, int w, int full);
 void fos_dev_test_plate_reset(void);
-int  fos_dev_test_fold257(int x);
+/* the largest value a plate of the last build holds, for graintest (#188) */
+int fos_dev_test_plate_max(void);
+int fos_dev_test_plate_raw(void);
+int  fos_dev_test_fold_x(int x, int w);
+/* the sizes a print pw wide and nf fields asks the plate to be, for graintest (#188) */
+void fos_dev_test_plate_size(int pw, int nf, int *w, int *h);
 /* the grain alone on a print w pixels wide of a frame whose Darkrooms-sized print is w_half wide: at
  * w_half and wider the strength is the stock's, and below it falls with the width */
 void fos_dev_test_grain(uint8_t *o, int w, int h, int c, int w_half, float stock, int mono, int level);
@@ -118,6 +123,10 @@ extern uint8_t fos_bmp_head[FOS_BMP_PIXELS];
 int  fos_print_load(const char *path, struct fos_print *p);     /* allocates p->px; 0 on failure */
 void fos_print_free(struct fos_print *p);
 int  fos_print_thumb(const char *path, uint8_t *thumb);         /* FOS_THUMB_W x FOS_THUMB_H RGB */
+/* the darkroom's files, whole (1) or cut short by a power cut, or not there (0) */
+int  fos_print_whole(const char *path);     /* a print: its headers, and its full size */
+int  fos_zoom_whole(const char *path);      /* a zoom file: its header, and every row */
+int  fos_jpeg_whole(const char *path);      /* a JPEG: FF D8 first, FF D9 last */
 
 /* ---------------------------------------------------------------- developing */
 
@@ -179,6 +188,7 @@ int fos_dev_preview(const struct fos_dev *d, uint8_t *lum, int w, int h);
 #define FOS_SHEET_FY 4
 #define FOS_SHEET_FW 108
 #define FOS_SHEET_FH 72
+#define FOS_SHEET_MAX 36            /* six strips of six: frames past these aren't on it */
 int fos_dev_sheet(const char *sheet, int film, const char *const *prints, int frames);
 
 /* ---------------------------------------------------------------- the rolls on the card (fos_lab.c) */
@@ -226,5 +236,19 @@ int  fos_lab_dcim_dir(char *buf, int size, int roll, int film, const char *when)
  * the logs. frames: room for FOS_MAX_FRAMES to work in. Returns how many
  * files or folders couldn't be removed; -1 for the roll in the camera */
 int  fos_lab_delete(int roll, int whole, struct fos_lab_frame *frames);
+
+
+/* Canon's own lossless JPEG decoder, for a port that has one (M-Film Core on the EOS M, a test):
+ * decode the RAW strip of path at off, len bytes, into the camera's memory as w x h samples at bpp
+ * 14 (Canon's packed raw) or 16, 0 on success with the card's and the decoder's times; px reads
+ * sample i of what it wrote, in memory order; release lets it go.  The darkroom tries it on the
+ * first two frames it develops and logs how its samples compare; the print is made as before. */
+struct fos_hwdec
+{
+    int (*decode)(const char *path, int off, int len, int w, int h, int bpp, int *read_ms, int *dec_ms);
+    int (*px)(int i);
+    void (*release)(void);
+};
+void fos_dev_hwdec(const struct fos_hwdec *h);
 
 #endif

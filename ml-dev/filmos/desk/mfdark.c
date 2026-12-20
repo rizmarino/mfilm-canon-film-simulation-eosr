@@ -100,6 +100,11 @@ int fos_port_seek(void *f, int offset) { return fseek(f, offset, SEEK_SET); }
 void fos_port_close(void *f) { if (f) fclose(f); }
 /* a frame stopped part way takes its JPEG off again: never anything on the card */
 int fos_port_remove(const char *path) { return on_card(path) ? -1 : remove(path) ? -1 : 0; }
+int fos_port_size(const char *path)
+{
+    struct stat st;
+    return path && *path && !stat(path, &st) ? (int) st.st_size : -1;
+}
 
 /* ---------------------------------------------------------------- the rolls on the card */
 
