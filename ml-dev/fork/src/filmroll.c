@@ -829,6 +829,18 @@ static void record_frame(int file_number)
         need_wind = 1;
 }
 
+static int boot_file = -1;              /* Canon's file counter when M-Film started (filmroll_init) */
+
+/* a file of this number (the RAW or a JPEG) on this card, in the current DCIM folder */
+static int frame_on_card(int file_number)
+{
+    char p[96];
+    snprintf(p, sizeof(p), "%s/%s%04d." FOS_RAW_EXT, get_dcim_dir(), get_file_prefix(), file_number);
+    if (is_file(p)) return 1;
+    snprintf(p, sizeof(p), "%s/%s%04d.JPG", get_dcim_dir(), get_file_prefix(), file_number);
+    return is_file(p);
+}
+
 /* log every new file number since the last poll */
 static void poll_frames()
 {
@@ -858,7 +870,21 @@ static void poll_frames()
                   : 1;
 
     last_shot_ms = get_ms_clock();
-    dbg("frames: file %d -> %d, logging %d", prev, now, count);
+    /* Numbers up to boot_file were taken before this power-on, while M-Film wasn't watching. Canon's file
+     * counter is the camera's, not the card's: shots on another card (eosr.36, 2026-12-21: four on the PNY
+     * while this card was out) move it on too, and were booked to the loaded roll with nothing to develop.
+     * So those are booked only if their file is on this card; a shot since power-on is booked as before (its
+     * file may not be written yet when the counter moves). Within one folder; across a new one, as before. */
+    int early = 0;
+    if (boot_file >= 0 && prev >= 0 && folder == roll_folder)
+    {
+        early = boot_file - prev;
+        if (early < 0) early += 9999;
+        if (early > 50) early = 0;      /* boot_file is behind prev (every poll after the catch-up), or not read */
+        if (early > count) early = count;
+    }
+    dbg("frames: file %d -> %d, logging %d%s", prev, now, count, early ? " (from before power-on: only those on this card)" : "");
+    int skipped = 0;
     for (int i = 1; i <= count; i++)
     {
         if (i == first_new)
@@ -867,8 +893,16 @@ static void poll_frames()
             update_log_path();
             write_header(" - continued from the previous DCIM folder");
         }
-        record_frame((prev + i - 1) % 9999 + 1);
+        const int n = (prev + i - 1) % 9999 + 1;
+        if (i <= early && !frame_on_card(n))
+        {
+            skipped++;
+            continue;
+        }
+        record_frame(n);
     }
+    if (skipped)
+        dbg("frames: %d of %d not on this card (shot on another card?): not booked to roll %d", skipped, count, roll_number);
 }
 
 /* ---------------------------------------------------------------- the film OS host */
@@ -3827,9 +3861,10 @@ static void filmroll_init()
         update_log_path();
     fos_ui_init();
     hud_palette_init();
-    dbg("init: M-Film " MFILM_VERSION ", fork build %s %s, roll %d loaded %d shot %d/%d, startup %d hud %d",
+    boot_file = get_shooting_card()->file_number;
+    dbg("init: M-Film " MFILM_VERSION ", fork build %s %s, roll %d loaded %d shot %d/%d, startup %d hud %d, file %d (last %d)",
         __DATE__, __TIME__, roll_number, roll_loaded, frames_shot, roll_exposures,
-        startup_picker, hud_enabled);
+        startup_picker, hud_enabled, boot_file, last_file_number);
 }
 
 /* The film OS's fonts are a file on the card (see fos_gfx.h): kept in
