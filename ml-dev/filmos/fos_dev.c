@@ -448,6 +448,10 @@ struct fos_dev
     int16_t *bvig_x, *bvig_y;
     uint8_t *bgx, *bfx;
     uint8_t *brgb, *bidx;               /* BIG_ROWS rows finished: RGB for the JPEG, indices for the zoom file */
+    /* a portrait big print's sums gathered a few print columns at a time while the RAW is read (big_row), in
+     * brgb + bidx, which wait idle until enlarging: pband_n columns of bh pixels, the first pband_o0 (-1: none) */
+    uint16_t *pband;
+    int pband_n, pband_o0;
     int16_t *berr;
     struct fos_jpeg *bjpeg;
     void *bzoom;
@@ -1463,6 +1467,24 @@ static int big_setup(struct fos_dev *d, int size)
     d->big = f; d->bshift = sh; d->bsize = size;
     d->bw = bw; d->bh = bh;
     d->bstraight = !portrait && !cflip;
+    /* portrait: a raw row is a column of the print, one sample or two in each of its bh rows, so summed straight in
+     * it touched a cache line in every row of the print for each raw row (on the R ~4x the landscape time, eosr.35:
+     * ~13 s a Large frame against ~2.6). Instead a few print columns are summed in a band laid out by column (each
+     * raw row runs along one of the band's columns in order, as a landscape row does along a print row), and the
+     * band is added into the print a column group at a time (big_flush). Sums wrap at 16 bits either way, so the
+     * print comes out the same. The band lives in the enlarging rows' memory (brgb, bidx), idle until then. */
+    d->pband = 0; d->pband_n = 0; d->pband_o0 = -1;
+    if (portrait)
+    {
+        int n = (n_rgb + n_idx) / (bh * 6);
+        if (n > 16) n = 16;
+        if (n >= 2)
+        {
+            d->pband = (uint16_t *) d->brgb;
+            d->pband_n = n;
+            memset(d->pband, 0, (size_t) n * bh * 6);
+        }
+    }
     snprintf(msg, sizeof(msg), "dev: a %d x %d print too (the sensor %d x %d to a pixel, %d KB in %d pieces)", bw, bh, f, f,
              bw * bh * 6 / 1024, nb);
     fos_port_log(msg);
@@ -1864,6 +1886,27 @@ static __attribute__((noinline)) void sum_row(const uint16_t *v, const uint8_t *
     }
 }
 
+/* a portrait print's band (big_setup) added into the print's rows, and emptied: for each row of the print, the
+ * band's few columns in one short run (where summing straight in took a cache line of every row for each raw row) */
+static __attribute__((noinline)) void big_flush(struct fos_dev *d)
+{
+    if (!d->pband || d->pband_o0 < 0) return;
+    const int bh = d->bh, o0 = d->pband_o0, step = bh * 3;
+    int n = d->bw - o0;
+    if (n > d->pband_n) n = d->pband_n;
+    uint16_t **rows = d->brow;
+    for (int k = 0; k < bh; k++)
+    {
+        uint16_t *p = rows[k] + 3 * o0, *q = d->pband + 3 * k;
+        for (int j = 0; j < n; j++, p += 3, q += step)
+        {
+            p[0] = (uint16_t) (p[0] + q[0]); p[1] = (uint16_t) (p[1] + q[1]); p[2] = (uint16_t) (p[2] + q[2]);
+            q[0] = q[1] = q[2] = 0;
+        }
+    }
+    d->pband_o0 = -1;
+}
+
 /* The same samples into the big print: raw row sy's columns pa .. pb - 1
  * (at[x]: the sample of column x). One at a time: a print pixel takes only
  * two or three of them a row, so there are no runs to sum in registers,
@@ -1903,6 +1946,24 @@ static __attribute__((noinline)) void big_row(struct fos_dev *d, const uint16_t 
     }
     else
     {
+        if (d->pband)
+        {
+            /* into the band (big_setup): its column o - pband_o0, laid out as a print row is */
+            if (d->pband_o0 < 0 || (int) o < d->pband_o0 || (int) o - d->pband_o0 >= d->pband_n)
+            {
+                big_flush(d);
+                d->pband_o0 = (int) o - (int) o % d->pband_n;
+            }
+            uint16_t *row = d->pband + (size_t) ((int) o - d->pband_o0) * d->bh * 3 + rs;
+            for (int x = pa; x < pb; x++)
+            {
+                const unsigned k = cm[x];
+                if (k == 0xFFFF) continue;
+                uint16_t *p = row + 3 * k + (x & 1);
+                *p = (uint16_t) (*p + (at[x] >> sh));
+            }
+            return;
+        }
         uint16_t **rows = d->brow;
         const int base = 3 * (int) o + rs;
         for (int x = pa; x < pb; x++)
@@ -2188,7 +2249,7 @@ static void small_hw(struct fos_dev *d)
  * does the work if it says no */
 static void full_hw(struct fos_dev *d)
 {
-    char msg[256], why[64];
+    char msg[256], why[96];
     const char *name = strrchr(d->cr2, '/');
     name = name ? name + 1 : d->cr2;
     if (!crxhw || d->want_big <= FOS_SIZE_S || !d->fr_cmp1_len) return;
@@ -4556,6 +4617,7 @@ static int dev_step(struct fos_dev *d, int budget_ms)
                     hw_end(d);
                     small_release(d);
                     crumb(d, "decoded, closing the CR3");
+                    if (d->big) big_flush(d);           /* a portrait print's last columns */
                     if (d->big) big_guards(d, "after decoding");
 #ifdef FOS_FULL
                     if (d->big == 1) big_demosaic(d);

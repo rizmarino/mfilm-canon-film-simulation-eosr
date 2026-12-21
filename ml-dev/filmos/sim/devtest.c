@@ -92,7 +92,11 @@ static const struct fos_hwdec hw_standin = { hw_decode, hw_px, hw_release };
  * soon as it is decoded; the frame goes into memory of its own (the camera's is Canon's develop buffer, not
  * the darkroom's) at Canon's pitch, 6896 samples, and each row is copied out a 32-bit word at a time into a
  * row buffer before it is unpacked. FOS_CRXHW=no: it refuses, and the darkroom decodes the track itself;
- * FOS_CRXHW=small: the small raw only. */
+ * FOS_CRXHW=small: the small raw only.
+ * eosr.36: FOS_PIECE_KB=n, the biggest contiguous piece of the camera's shoot memory (32768 on the R; unset: no
+ * limit): a sample that doesn't fit one (with the camera's 12 KB of CMP1 and alignment) goes, as on the camera,
+ * into Canon's decode memory DecMem1 instead (memory of its own here, not the darkroom's: FOS_MEM_KB doesn't count
+ * it), up to its 55,050,240 B; FOS_DECMEM1=no: DecMem1 refuses, and the darkroom decodes the track itself. */
 #include "../fos_crx.h"
 static uint8_t *crxhw_frame;
 static uint32_t *crxhw_rowbuf;
@@ -127,6 +131,13 @@ static void crxhw_pack(uint8_t *o, const uint16_t *row, int w)
     }
     if (bits) *o = (uint8_t) acc;
 }
+static int crxhw_dm;                        /* the sample is in the DecMem1 stand-in */
+static void crxhw_smp_free(uint8_t *smp)
+{
+    if (crxhw_dm) { free(smp); fos_port_log("crxhw: DecMem1 given back (stand-in)"); }
+    else fos_port_free(smp);
+    crxhw_dm = 0;
+}
 static int crxhw_decode(void *f, unsigned off, unsigned len, const uint8_t *cmp1, int cmp1_len, int w, int h,
                         int *read_ms, int *dec_us, char *why, int why_size)
 {
@@ -142,10 +153,25 @@ static int crxhw_decode(void *f, unsigned off, unsigned len, const uint8_t *cmp1
     if (small) c = fos_crx_open(cmp1, cmp1_len, off, len, crxhw_rd, f, &cw, &ch, &err);
     else
     {
-        smp = fos_port_alloc((int) len);
+        const char *pk = getenv("FOS_PIECE_KB"), *dm = getenv("FOS_DECMEM1");
+        const unsigned slen = (len + 4095) & ~4095u;
+        if (pk && atoi(pk) > 0 && (slen + 4096 + 8192) / 1024 > (unsigned) atoi(pk))
+        {
+            /* no piece of shoot memory holds it: DecMem1 */
+            if (dm && !strcmp(dm, "no"))
+            { snprintf(why, why_size, "no %d KB for the sample; DecMem1: the stand-in refuses (FOS_DECMEM1=no)", (int) (slen >> 10)); return -1; }
+            if (slen + 4096 > 0x3480000u)
+            { snprintf(why, why_size, "no %d KB for the sample; DecMem1: map +3480000", (int) (slen >> 10)); return -1; }
+            smp = malloc(slen + 4096);
+            crxhw_dm = 1;
+            char m[96];
+            snprintf(m, sizeof(m), "crxhw: full raw: sample %u B to DecMem1 (stand-in); reading", len);
+            fos_port_log(m);
+        }
+        else smp = fos_port_alloc((int) len);
         if (!smp) { snprintf(why, why_size, "no %d KB for the sample", (int) (len >> 10)); return -1; }
         if (fseek(f, (long) off, SEEK_SET) || fread(smp, 1, len, f) != len)
-        { fos_port_free(smp); snprintf(why, why_size, "read"); return -1; }
+        { crxhw_smp_free(smp); snprintf(why, why_size, "read"); return -1; }
         crxhw_smp = smp; crxhw_smp_off = off; crxhw_smp_len = len;
         c = fos_crx_open(cmp1, cmp1_len, off, len, crxhw_rd_mem, 0, &cw, &ch, &err);
     }
@@ -153,7 +179,7 @@ static int crxhw_decode(void *f, unsigned off, unsigned len, const uint8_t *cmp1
     {
         snprintf(why, why_size, "%s", err ? err : "size");
         if (c) fos_crx_close(c);
-        fos_port_free(smp); crxhw_smp = 0;
+        crxhw_smp_free(smp); crxhw_smp = 0;
         return -1;
     }
     crxhw_w = w; crxhw_h = h; crxhw_full = !small;
@@ -168,7 +194,7 @@ static int crxhw_decode(void *f, unsigned off, unsigned len, const uint8_t *cmp1
     }
     free(row);
     fos_crx_close(c);
-    fos_port_free(smp); crxhw_smp = 0;          /* the sample goes once it is decoded, as on the camera */
+    crxhw_smp_free(smp); crxhw_smp = 0;         /* the sample goes once it is decoded, as on the camera */
     if (!small) crxhw_rowbuf = malloc((size_t) crxhw_pitch);
     *read_ms = 1; *dec_us = 2;
     if (why[0]) { free(crxhw_frame); crxhw_frame = 0; free(crxhw_rowbuf); crxhw_rowbuf = 0; return -1; }
