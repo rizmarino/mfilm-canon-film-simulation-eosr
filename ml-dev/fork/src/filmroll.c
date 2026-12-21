@@ -2254,7 +2254,7 @@ static int ch_decode(void *f, unsigned off, unsigned len, const uint8_t *cmp1, i
     if (w != CH_W || h != CH_H || cmp1_len < 32 || cmp1_len > 64 || ch_be32(cmp1 + 8) != CH_W || ch_be32(cmp1 + 12) != CH_H
         || cmp1[0x18] != 14 || cmp1[0x19] >> 4 != 4 || (cmp1[0x1A] & 0xF))
     { snprintf(why, why_size, "not the R's small raw"); return -1; }
-    if (len < 4096 || len > (8 << 20)) { snprintf(why, why_size, "sample of %u B", len); return -1; }
+    if (len < 4096 || len > (8 << 20)) { snprintf(why, why_size, "sample of %d B", (int) len); return -1; }
     uint32_t m = MEM(CH_MGR), c = MEM(CH_CTX);
     if (!ch_ram(m) || !ch_ram(c) || !ch_ram(MEM(m + 0x10))) { snprintf(why, why_size, "no algsmgr (%x %x)", m, c); return -1; }
     uint32_t st = MEM(m + 0x10);
@@ -2266,17 +2266,17 @@ static int ch_decode(void *f, unsigned off, unsigned len, const uint8_t *cmp1, i
     while (take_semaphore(ch_sem, 1) == 0) ;
 
     uint32_t slen = (len + 4095) & ~4095;
-    if (!(ch_S = ch_alloc(slen + 4096, &sbuf))) CH_NO("no %u KB for the sample", slen >> 10);
-    if (!(ch_O = ch_alloc(CH_OUT, &obuf))) CH_NO("no %u KB for the output", CH_OUT >> 10);
+    if (!(ch_S = ch_alloc(slen + 4096, &sbuf))) CH_NO("no %d KB for the sample", (int) (slen >> 10));
+    if (!(ch_O = ch_alloc(CH_OUT, &obuf))) CH_NO("no %d KB for the output", (int) (CH_OUT >> 10));
     uint32_t cbuf = sbuf + slen;
     /* the sample, by DMA into the uncached buffer, from the frame's own open file (the darkroom seeks before
      * its next read); the CMP1 beside it */
-    if (ch_tries < 3) dbg("crxhw: sample %u B to %x, output %d B to %x; reading", len, sbuf, CH_OUT, obuf);
+    if (ch_tries < 3) dbg("crxhw: sample %d B to %x, output %d B to %x; reading", (int) len, sbuf, CH_OUT, obuf);
     int t0 = get_ms_clock(), got = -1;
     if (!f) CH_NO("no file");
     if (FIO_SeekSkipFile(f, off, SEEK_SET) == (int) off) got = FIO_ReadFile(f, (void *) sbuf, len);
     *read_ms = get_ms_clock() - t0;
-    if (got != (int) len) CH_NO("read %d of %u B", got, len);
+    if (got != (int) len) CH_NO("read %d of %d B", got, (int) len);
     for (int i = 0; i < cmp1_len; i++) ((volatile uint8_t *) cbuf)[i] = cmp1[i];
     /* no dirty cached lines over the output: the engine's DMA writes under them (yields between pieces) */
     for (uint32_t o = 0; o < CH_OUT; o += 256 * 1024)

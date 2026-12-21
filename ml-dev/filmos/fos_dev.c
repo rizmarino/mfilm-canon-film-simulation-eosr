@@ -1224,6 +1224,17 @@ static int setup_maps(struct fos_dev *d)
         d->seg_off[k] = 3 * (portrait ? o * FOS_PRINT_W : d->ox0 + o);
     }
     for (int k = 0; k <= clen; k++) d->seg_x0[k] = (uint16_t) (d->seg_x0[k] + d->crop_l);
+    if (d->small)
+    {
+        /* the small raw is demosaiced as it is binned (small_bin): every sample gives its print pixel all
+         * three colours, red and blue x4 and green x8, so each line's even and odd counts are made twice
+         * the samples it takes (expose_cam's means: red 4 n, green 8 n, blue 4 n of n samples) */
+        for (int o = 0; o < FOS_PRINT_W; o++)
+        {
+            d->ne_r[o] = d->no_r[o] = (uint16_t) (2 * (d->ne_r[o] + d->no_r[o]));
+            d->ne_c[o] = d->no_c[o] = (uint16_t) (2 * (d->ne_c[o] + d->no_c[o]));
+        }
+    }
     /* the segments' shapes, the same on every row, for sum_row: when the
      * samples fit word halves four times and every segment has two */
     if (d->bits <= 14 && d->crop_w >= 2 * clen && d->crop_w <= 32 * clen)
@@ -2145,16 +2156,16 @@ static void small_hw(struct fos_dev *d)
         {
             d->small = 2;
             d->sm_held = 1;
-            snprintf(msg, sizeof(msg), "dev: %s: Small print from the small raw (trak%d, %d x %d, %u KB): Canon's decoder, "
-                     "read %d ms, decode %d us, %d ms in all", name, d->sm_trak - 1, d->src_w, d->high, d->sm_size / 1024,
+            snprintf(msg, sizeof(msg), "dev: %s: Small print from the small raw (trak%d, %d x %d, %d KB): Canon's decoder, "
+                     "read %d ms, decode %d us, %d ms in all", name, d->sm_trak - 1, d->src_w, d->high, (int) (d->sm_size / 1024),
                      d->sm_read_ms, d->sm_dec_us, fos_port_ms() - t0);
             fos_port_log(msg);
             return;
         }
         why[sizeof(why) - 1] = 0;
     }
-    snprintf(msg, sizeof(msg), "dev: %s: Small print from the small raw (trak%d, %d x %d, %u KB): M-Film's decoder%s%s%s",
-             name, d->sm_trak - 1, d->src_w, d->high, d->sm_size / 1024, crxhw ? " (Canon's said no: " : "",
+    snprintf(msg, sizeof(msg), "dev: %s: Small print from the small raw (trak%d, %d x %d, %d KB): M-Film's decoder%s%s%s",
+             name, d->sm_trak - 1, d->src_w, d->high, (int) (d->sm_size / 1024), crxhw ? " (Canon's said no: " : "",
              crxhw ? why : "", crxhw ? ")" : "");
     fos_port_log(msg);
 }
@@ -2166,21 +2177,93 @@ static void small_release(struct fos_dev *d)
     d->sm_held = 0;
 }
 
+/* The small raw (eosr.34): binned as a mosaic, a print pixel takes only ~2.25 x 2.25 of its samples, and
+ * its red and its blue then come from places up to a sample apart, which drew thin red / blue fringes along
+ * hard edges (the full raw's ~9 x 9 samples a pixel hide that). So each sample's two missing colours are
+ * filled in first, bilinear from its row and the rows above and below (a ring of three rows in crxrow),
+ * and the print pixel takes all three colours of every sample it covers: red, green and blue come from
+ * the same area. Sums of neighbours, not means, so nothing is rounded: red and blue x4, green x8, the
+ * counts set to match in setup_maps. The frame's first and last rows take the row inside as their
+ * missing neighbour; the columns either side of the picture are the small raw's own (col0 = 1). */
+static FOS_HOT __attribute__((noinline)) void small_bin(struct fos_dev *d, int y)
+{
+    const int W = d->src_w, H = d->raw_h, ro = d->rowoff[y];
+    if (ro < 0) return;
+    const int ya = y > 0 ? y - 1 : 1, yb = y + 1 < H ? y + 1 : H - 2;
+    const uint16_t *v = d->crxrow + (y % 3) * W + d->col0;
+    const uint16_t *m = d->crxrow + (ya % 3) * W + d->col0, *p = d->crxrow + (yb % 3) * W + d->col0;
+    /* rs 0: red's row (R G R G ..), its colour on the even columns, blue in the rows either side;
+     * 1: blue's (G B G B ..), on the odd ones, red either side */
+    const int rs = (y ^ d->rphase) & 1, ci = rs ? 2 : 0, oi = 2 - ci;
+    uint32_t *sums = d->sums + ro;
+    const uint16_t *seg_x0 = d->seg_x0;
+    const int32_t *seg_off = d->seg_off;
+    const int clen = d->rows_axis_x ? d->oh : d->ow;
+    int x = seg_x0[0];
+    for (int k = 0; k < clen; k++)
+    {
+        const int e = seg_x0[k + 1];
+        /* the row's own colour, green and the other colour, x4 */
+        uint32_t c = 0, g = 0, o = 0;
+        if ((x & 1) != rs)
+        {
+            /* a green sample first */
+            g += 4 * v[x]; c += 2 * (v[x - 1] + v[x + 1]); o += 2 * (m[x] + p[x]);
+            x++;
+        }
+        for (; x + 1 < e; x += 2)
+        {
+            /* the colour's sample at x, a green one at x + 1 */
+            c += 6 * v[x] + 2 * v[x + 2];
+            g += v[x - 1] + 5 * v[x + 1] + m[x] + p[x];
+            o += m[x - 1] + p[x - 1] + 3 * (m[x + 1] + p[x + 1]);
+        }
+        if (x < e)
+        {
+            c += 4 * v[x]; g += v[x - 1] + v[x + 1] + m[x] + p[x]; o += m[x - 1] + m[x + 1] + p[x - 1] + p[x + 1];
+            x++;
+        }
+        uint32_t *q = sums + seg_off[k];
+        q[ci] += c;
+        q[1] += 2 * g;
+        q[oi] += o;
+    }
+}
+
+/* a row of the small raw (the picture's: col0 applied) is in, at d->sy: where the frame clips counted
+ * from its samples as scatter does, and the row before it (the frame's last: this one too) binned */
+static void small_row(struct fos_dev *d, const uint16_t *src)
+{
+    const int y = d->sy, n = d->raw_w;
+#ifdef FOS_DEV_TEST
+    for (int k = 0; k < n; k++) fos_dev_test_sample(k, y, src[k]);
+#endif
+    if (d->rowoff[y] >= 0 && (y & 15) < 2 && d->whist)
+        white_row(src, src + n, d->whist + WBINS * ((y ^ d->rphase) & 1), d->whist + WBINS * (((y ^ d->rphase) & 1) + 1),
+                  d->wbase, d->wshift);
+    if (y > 0) small_bin(d, y - 1);
+    if (y == d->raw_h - 1) small_bin(d, y);
+    if (++d->sy == d->raw_h) { d->sy = 0; d->sx0 += d->sw; d->sl++; }
+}
+
 /* decode about n samples straight into the print's sums */
 static void decode(struct fos_dev *d, long n)
 {
     if (d->crx)
     {
         /* a CR3: whole rows, each straight from the decoder into the print's sums (the small raw: from
-         * Canon's decoder's memory when it decoded the frame, and a column in, col0) */
+         * Canon's decoder's memory when it decoded the frame, and a column in, col0, through small_row) */
         while (n > 0 && d->done < d->total)
         {
             if (d->sx != 0) { fail(d, "CR3 row out of step"); return; }
+            const int y = (int) (d->done / d->raw_w);
+            uint16_t *row = d->small ? d->crxrow + (y % 3) * d->src_w : d->crxrow;
             int u0 = fos_port_us();
-            if (d->small == 2 ? crxhw->row((int) (d->done / d->raw_w), d->crxrow) < 0 : fos_crx_row(d->crx, d->crxrow) < 0)
+            if (d->small == 2 ? crxhw->row(y, row) < 0 : fos_crx_row(d->crx, row) < 0)
             { fail(d, "can't decode this CR3 (damaged?)"); return; }
             int u1 = fos_port_us();
-            scatter(d, d->crxrow + d->col0, d->raw_w);
+            if (d->small) small_row(d, row + d->col0);
+            else scatter(d, row, d->raw_w);
             d->us_row += u1 - u0;
             d->us_scatter += fos_port_us() - u1;
             d->done += d->raw_w;
@@ -4282,7 +4365,7 @@ static void log_times(struct fos_dev *d)
     {
         /* which raw and which decoder made the print, and what that took */
         snprintf(msg, sizeof(msg), "dev: frame %d: from the small raw (trak%d) by Canon's decoder: read %d ms, decode %d us, "
-                 "rows unpacked %ld ms, into the print %ld ms", d->frame, d->sm_trak - 1, d->sm_read_ms, d->sm_dec_us,
+                 "rows unpacked %ld ms, demosaiced into the print %ld ms", d->frame, d->sm_trak - 1, d->sm_read_ms, d->sm_dec_us,
                  d->us_row / 1000, d->us_scatter / 1000);
         fos_port_log(msg);
     }
@@ -4297,8 +4380,8 @@ static void log_times(struct fos_dev *d)
         snprintf(msg, sizeof(msg), "dev: frame %d: the CR3 decoder read the card %d times (%d KB at a time), %d ms of the read time above",
                  d->frame, d->crx_reads, d->crx_buf / 1024, d->crx_read_ms);
         fos_port_log(msg);
-        snprintf(msg, sizeof(msg), "dev: frame %d: of the decode, the CR3 rows took %ld ms (card reads in them: %d), into the print %ld ms",
-                 d->frame, d->us_row / 1000, d->crx_read_ms, d->us_scatter / 1000);
+        snprintf(msg, sizeof(msg), "dev: frame %d: of the decode, the CR3 rows took %ld ms (card reads in them: %d), %sinto the print %ld ms",
+                 d->frame, d->us_row / 1000, d->crx_read_ms, d->small ? "demosaiced " : "", d->us_scatter / 1000);
         fos_port_log(msg);
     }
 }
@@ -4376,8 +4459,10 @@ static int dev_step(struct fos_dev *d, int budget_ms)
                 }
                 if (d->crx)
                 {
-                    /* a CR3's rows come from its decoder, not from this buffer; the small raw's are 2 columns wider than the picture */
+                    /* a CR3's rows come from its decoder, not from this buffer; the small raw's are 2 columns wider than the
+                     * picture, and three of them at a time (small_bin's ring) */
                     int rw = d->src_w > d->raw_w ? d->src_w : d->raw_w;
+                    if (d->small) rw *= 3;
                     d->crxrow = fos_port_alloc(rw * 2);
                     if (!d->crxrow) return fail_mem(d, rw * 2);
                     if (d->small) small_hw(d);
