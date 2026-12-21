@@ -2786,10 +2786,53 @@ static void mem_bench()
     tmp_free(w);
 }
 
+/* ---- a block freed twice (eosr.37): eosr.36 left one ML ASSERT on the camera (mem.c memcheck_remove, task film_dev,
+ * roll 030 frame 10; ML refused the second free, the prints were whole), with no caller in it. Now the port's frees
+ * look at Magic Lantern's header first: a block already freed is logged with who freed it before and whose it was
+ * (fos_mguard.h) and left alone, so there is no ASSERT and no ML console over the screen. */
+#define MG_CACHEABLE(p) CACHEABLE(p)
+#define MG_UNCACHEABLE(p) UNCACHEABLE(p)
+#include "fos_mguard.h"
+static int mg_reports;
+static int disp_changes, disp_last_ms;          /* display_watch: for the double free's lines */
+
+void fos_port_free(void *p);
+
+static void mg_task(const struct mg_ev *e, char *s, int n)
+{
+    if (e) snprintf(s, n, "%x (fos_port_free %d), task %s, %d ms ago", (uint32_t) e->caller,
+                    (int) (e->caller - (uintptr_t) &fos_port_free), e->task ? e->task : "?", get_ms_clock() - e->ms);
+    else snprintf(s, n, "not in M-Film's last %d allocations and frees", MG_HIST);
+}
+
+static void port_free(void *p, void *caller)
+{
+    if (!p) return;
+    if (mg_freed(p))
+    {
+        if (mg_reports++ < 10)
+        {
+            char a[96];
+            dbg("mem: double free of %x from %x (task %s), skipped; fos_port_free at %x", (uint32_t) (uintptr_t) p,
+                (uint32_t) (uintptr_t) caller, get_current_task_name(), (uint32_t) (uintptr_t) &fos_port_free);
+            mg_task(mg_find(p, 1), a, sizeof(a));
+            dbg("mem: %x freed before by %s", (uint32_t) (uintptr_t) p, a);
+            const struct mg_ev *al = mg_find(p, 0);
+            mg_task(al, a, sizeof(a));
+            dbg("mem: %x allocated (%d B) by %s; display changes so far %d, the last %d ms ago", (uint32_t) (uintptr_t) p,
+                al ? al->size : -1, a, disp_changes, disp_changes ? get_ms_clock() - disp_last_ms : -1);
+        }
+        return;
+    }
+    mg_note(p, caller, get_current_task_name(), get_ms_clock(), -1);
+    free(p);
+}
+
 void *fos_port_alloc(int size)
 {
     void *p = tmp_malloc(size);
     if (!p) dbg("alloc: %d bytes failed", size);
+    mg_note(p, __builtin_return_address(0), get_current_task_name(), get_ms_clock(), size);
     return p;
 }
 
@@ -2801,7 +2844,7 @@ void fos_port_memdesc(char *s, int n)
 
 void fos_port_free(void *p)
 {
-    if (p) free(p);
+    port_free(p, __builtin_return_address(0));
 }
 
 /* memory that stays, for the chosen language's file: cached, as the fonts' is */
@@ -2809,12 +2852,13 @@ void *fos_port_keep(int size)
 {
     void *p = malloc(size);
     if (!p) dbg("keep: %d bytes failed", size);
+    mg_note(p, __builtin_return_address(0), get_current_task_name(), get_ms_clock(), size);
     return p;
 }
 
 void fos_port_unkeep(void *p)
 {
-    if (p) free(p);
+    port_free(p, __builtin_return_address(0));
 }
 
 void fos_port_roll(struct fos_roll *r)
@@ -3988,6 +4032,43 @@ static void hud_why_hidden()
         CURRENT_GUI_MODE, gui_menu_shown(), lv_luma_is_accurate());
 }
 
+/* the screen the camera shows on (eosr.37): display off / on and the output (the R's rear screen or its EVF, by the
+ * eye sensor) as they change, so a log tells what the screen did around anything else (eosr.36's double free came
+ * as riz went from the rear screen to the EVF and back while developing). From the main loop, every 50 ms when it
+ * gets the processor (the darkroom's task lets it in every 40 ms); the first 40 changes a boot, then every 50th. */
+static const char *disp_name(int type)
+{
+#ifdef CONFIG_R
+    return type < 0 ? "unknown" : (type & 0x10) ? "EVF" : (type & 1) ? "rear screen" : "other";
+#else
+    return "screen";
+#endif
+}
+
+static void display_watch(void)
+{
+    static int was_on = -1, was_type = -2, logged = 0;
+    int on = DISPLAY_IS_ON ? 1 : 0, type = 0;
+#ifdef CONFIG_R
+    type = DISP_VRAM_STRUCT_PTR ? (int) DV_DISP_TYPE : -1;     /* DispVram's display type: 0x1 panel, 0x10 EVF */
+#endif
+    if (on == was_on && type == was_type) return;
+    int first = was_on < 0, now = get_ms_clock();
+    if (!first) { disp_changes++; disp_last_ms = now; }
+    if (first || logged < 40 || disp_changes % 50 == 0)
+    {
+        logged++;
+        if (first || on != was_on)
+            dbg("screen: display %s (%s, type %x)%s; change %d", on ? "on" : "off", disp_name(type), type,
+                dev_busy ? " while developing" : "", disp_changes);
+        if (!first && type != was_type)
+            dbg("screen: output changed: %s -> %s (type %x -> %x)%s; change %d", disp_name(was_type), disp_name(type),
+                was_type, type, dev_busy ? " while developing" : "", disp_changes);
+    }
+    was_on = on;
+    was_type = type;
+}
+
 static void filmroll_task()
 {
     while (!ml_started)
@@ -4009,6 +4090,7 @@ static void filmroll_task()
     TASK_LOOP
     {
         poll_frames();
+        display_watch();
 #ifdef CONFIG_R
         raw_check_step();
 #endif
