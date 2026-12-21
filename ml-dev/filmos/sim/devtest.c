@@ -83,49 +83,115 @@ static int hw_px(int i)
 static void hw_release(void) { }
 static const struct fos_hwdec hw_standin = { hw_decode, hw_px, hw_release };
 
-/* FOS_CRXHW=1: a stand-in for Canon's CRX decoder of the small raw (the EOS R's, filmroll.c): the whole
- * track decoded at once (with fos_crx) into a frame in Canon's MEM1 packing, 14 bits a sample, and served
- * row by row through fos_dev_unpack14 as the camera serves Canon's. The print must come out as from the
- * darkroom's own decoder. FOS_CRXHW=no: it refuses, and the darkroom decodes the track itself. */
+/* FOS_CRXHW=1: a stand-in for Canon's CRX decoder (the EOS R's, filmroll.c): the whole track decoded at
+ * once (with fos_crx) into a frame in Canon's MEM1 packing, 14 bits a sample, and served row by row through
+ * fos_dev_unpack14 as the camera serves Canon's. The print must come out as from the darkroom's own decoder.
+ * The small raw (1624 x 1080): pitch 1624 samples, decoded straight from the file. The full raw (eosr.35,
+ * Medium / Large / Full prints): as on the camera, the track's sample is read into memory of the darkroom's
+ * (fos_port_alloc, so FOS_MEM_KB counts it: no room = refused, the darkroom decodes it itself) and let go as
+ * soon as it is decoded; the frame goes into memory of its own (the camera's is Canon's develop buffer, not
+ * the darkroom's) at Canon's pitch, 6896 samples, and each row is copied out a 32-bit word at a time into a
+ * row buffer before it is unpacked. FOS_CRXHW=no: it refuses, and the darkroom decodes the track itself;
+ * FOS_CRXHW=small: the small raw only. */
 #include "../fos_crx.h"
 static uint8_t *crxhw_frame;
-static int crxhw_w, crxhw_h, crxhw_pitch;
+static uint32_t *crxhw_rowbuf;
+static int crxhw_w, crxhw_h, crxhw_pitch, crxhw_full;
+static const uint8_t *crxhw_smp;
+static unsigned crxhw_smp_off, crxhw_smp_len;
 static int crxhw_rd(void *ctx, unsigned off, void *buf, int n)
 {
     if (fseek(ctx, (long) off, SEEK_SET)) return 0;
     return (int) fread(buf, 1, (size_t) n, ctx);
 }
+/* the full raw's reads, from the sample in memory */
+static int crxhw_rd_mem(void *ctx, unsigned off, void *buf, int n)
+{
+    (void) ctx;
+    if (off < crxhw_smp_off || off - crxhw_smp_off >= crxhw_smp_len) return 0;
+    unsigned k = crxhw_smp_len - (off - crxhw_smp_off);
+    if ((unsigned) n < k) k = (unsigned) n;
+    memcpy(buf, crxhw_smp + (off - crxhw_smp_off), k);
+    return (int) k;
+}
+/* a row into MEM1 packing: a bitstream from the lowest bit of the first byte up */
+static void crxhw_pack(uint8_t *o, const uint16_t *row, int w)
+{
+    uint64_t acc = 0;
+    int bits = 0;
+    for (int x = 0; x < w; x++)
+    {
+        acc |= (uint64_t) (row[x] & 0x3FFF) << bits;
+        bits += 14;
+        while (bits >= 8) { *o++ = (uint8_t) acc; acc >>= 8; bits -= 8; }
+    }
+    if (bits) *o = (uint8_t) acc;
+}
 static int crxhw_decode(void *f, unsigned off, unsigned len, const uint8_t *cmp1, int cmp1_len, int w, int h,
                         int *read_ms, int *dec_us, char *why, int why_size)
 {
-    if (!strcmp(getenv("FOS_CRXHW"), "no")) { snprintf(why, why_size, "the stand-in refuses (FOS_CRXHW=no)"); return -1; }
+    const char *mode = getenv("FOS_CRXHW");
+    if (!strcmp(mode, "no")) { snprintf(why, why_size, "the stand-in refuses (FOS_CRXHW=no)"); return -1; }
+    const int small = w == 1624 && h == 1080;
+    if (!small && !strcmp(mode, "small")) { snprintf(why, why_size, "the stand-in does the small raw only"); return -1; }
+    if (crxhw_frame) { snprintf(why, why_size, "still holding a frame"); return -1; }
     const char *err = 0;
     int cw = 0, ch = 0;
-    struct fos_crx *c = fos_crx_open(cmp1, cmp1_len, off, len, crxhw_rd, f, &cw, &ch, &err);
-    if (!c || cw != w || ch != h) { snprintf(why, why_size, "%s", err ? err : "size"); if (c) fos_crx_close(c); return -1; }
-    crxhw_w = w; crxhw_h = h; crxhw_pitch = w * 14 / 8;
+    uint8_t *smp = 0;
+    struct fos_crx *c;
+    if (small) c = fos_crx_open(cmp1, cmp1_len, off, len, crxhw_rd, f, &cw, &ch, &err);
+    else
+    {
+        smp = fos_port_alloc((int) len);
+        if (!smp) { snprintf(why, why_size, "no %d KB for the sample", (int) (len >> 10)); return -1; }
+        if (fseek(f, (long) off, SEEK_SET) || fread(smp, 1, len, f) != len)
+        { fos_port_free(smp); snprintf(why, why_size, "read"); return -1; }
+        crxhw_smp = smp; crxhw_smp_off = off; crxhw_smp_len = len;
+        c = fos_crx_open(cmp1, cmp1_len, off, len, crxhw_rd_mem, 0, &cw, &ch, &err);
+    }
+    if (!c || cw != w || ch != h)
+    {
+        snprintf(why, why_size, "%s", err ? err : "size");
+        if (c) fos_crx_close(c);
+        fos_port_free(smp); crxhw_smp = 0;
+        return -1;
+    }
+    crxhw_w = w; crxhw_h = h; crxhw_full = !small;
+    crxhw_pitch = (small ? w : (w + 15) / 16 * 16) * 14 / 8;       /* Canon's pitches: 1624, 6896 samples */
     crxhw_frame = calloc((size_t) crxhw_pitch * h + 8, 1);
     uint16_t *row = malloc((size_t) w * 2);
+    why[0] = 0;
     for (int y = 0; y < h; y++)
     {
         if (fos_crx_row(c, row) < 0) { snprintf(why, why_size, "row %d", y); break; }
-        uint8_t *o = crxhw_frame + (size_t) y * crxhw_pitch;
-        for (int x = 0; x < w; x++)
-            for (int k = 0; k < 14; k++)
-                if (row[x] >> k & 1) o[(x * 14 + k) >> 3] |= (uint8_t) (1 << ((x * 14 + k) & 7));
+        crxhw_pack(crxhw_frame + (size_t) y * crxhw_pitch, row, w);
     }
     free(row);
     fos_crx_close(c);
+    fos_port_free(smp); crxhw_smp = 0;          /* the sample goes once it is decoded, as on the camera */
+    if (!small) crxhw_rowbuf = malloc((size_t) crxhw_pitch);
     *read_ms = 1; *dec_us = 2;
-    return why[0] ? -1 : 0;
+    if (why[0]) { free(crxhw_frame); crxhw_frame = 0; free(crxhw_rowbuf); crxhw_rowbuf = 0; return -1; }
+    return 0;
 }
 static int crxhw_row(int y, uint16_t *out)
 {
     if (!crxhw_frame || y < 0 || y >= crxhw_h) return -1;
-    fos_dev_unpack14(crxhw_frame + (size_t) y * crxhw_pitch, out, crxhw_w);
+    const uint8_t *src = crxhw_frame + (size_t) y * crxhw_pitch;
+    if (crxhw_full)
+    {
+        /* the camera's way out of Canon's buffer: 32-bit words into a row buffer, then unpacked */
+        for (int i = 0; i < crxhw_pitch / 4; i++) memcpy(crxhw_rowbuf + i, src + 4 * i, 4);
+        src = (const uint8_t *) crxhw_rowbuf;
+    }
+    fos_dev_unpack14(src, out, crxhw_w);
     return 0;
 }
-static void crxhw_release(void) { free(crxhw_frame); crxhw_frame = 0; }
+static void crxhw_release(void)
+{
+    free(crxhw_frame); crxhw_frame = 0;
+    free(crxhw_rowbuf); crxhw_rowbuf = 0;
+}
 static const struct fos_crxhw crxhw_standin = { crxhw_decode, crxhw_row, crxhw_release };
 
 static int load_u16(const char *path)

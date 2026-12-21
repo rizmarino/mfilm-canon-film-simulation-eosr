@@ -478,7 +478,13 @@ struct fos_dev
     uint8_t sm_cmp1[64];
     int sm_cmp1_len;
     int sm_read_ms, sm_dec_us;          /* Canon's decoder: its file read and its decode */
-    int sm_held;                        /* Canon's decoder holds this frame's rows (released at the end) */
+    int sm_held;                        /* Canon's decoder holds this frame's rows, small or full raw (released at the end) */
+    /* the full raw's track (parse_cr3), for Canon's decoder of a Medium / Large / Full print (eosr.35): 1 when
+     * its rows come from Canon's decoder, 0 from the darkroom's own */
+    unsigned fr_off, fr_size;
+    uint8_t fr_cmp1[64];
+    int fr_cmp1_len;
+    int full_hw;
 };
 
 /* Which raw rows are red-green: LibRaw has every Canon here RGGB from the
@@ -872,6 +878,12 @@ static int parse_cr3(struct fos_dev *d)
         from = b;
     }
     if (!best_len) return fail(d, "no RAW in this CR3");
+    d->fr_cmp1_len = 0;
+    if (best_len <= (int) sizeof(d->fr_cmp1))
+    {
+        d->fr_off = best_off; d->fr_size = best_size; d->fr_cmp1_len = best_len;
+        memcpy(d->fr_cmp1, best_cmp1, best_len);
+    }
     if (meta_off)
     {
         /* its records: size (4), type (2), 6 more; type 8 holds sub-records (size, tag, a TIFF), tag 0x927C the maker note */
@@ -2170,6 +2182,35 @@ static void small_hw(struct fos_dev *d)
     fos_port_log(msg);
 }
 
+/* The full raw's rows from Canon's decoder (eosr.35), for a Medium, Large or Full print: tried once a frame,
+ * before setup_maps takes the big print's memory, so the port's room for the track's sample (~33 MB on the
+ * R, given back as soon as it is decoded) doesn't compete with it; the darkroom's own decoder (open already)
+ * does the work if it says no */
+static void full_hw(struct fos_dev *d)
+{
+    char msg[256], why[64];
+    const char *name = strrchr(d->cr2, '/');
+    name = name ? name + 1 : d->cr2;
+    if (!crxhw || d->want_big <= FOS_SIZE_S || !d->fr_cmp1_len) return;
+    why[0] = 0;
+    int t0 = fos_port_ms();
+    int rc = crxhw->decode(d->f, d->fr_off, d->fr_size, d->fr_cmp1, d->fr_cmp1_len, d->wide, d->high,
+                           &d->sm_read_ms, &d->sm_dec_us, why, sizeof(why));
+    d->file_at = -1;                            /* it read the file: our next read seeks */
+    why[sizeof(why) - 1] = 0;
+    if (rc == 0)
+    {
+        d->full_hw = 1;
+        d->sm_held = 1;
+        snprintf(msg, sizeof(msg), "dev: %s: the full raw (%d x %d, %d KB): Canon's decoder, read %d ms, decode %d us, %d ms in all",
+                 name, d->wide, d->high, (int) (d->fr_size / 1024), d->sm_read_ms, d->sm_dec_us, fos_port_ms() - t0);
+    }
+    else
+        snprintf(msg, sizeof(msg), "dev: %s: the full raw (%d x %d, %d KB): M-Film's decoder (Canon's said no: %s)",
+                 name, d->wide, d->high, (int) (d->fr_size / 1024), why);
+    fos_port_log(msg);
+}
+
 /* the frame's rows are in: Canon's decoder lets its memory go */
 static void small_release(struct fos_dev *d)
 {
@@ -2259,7 +2300,7 @@ static void decode(struct fos_dev *d, long n)
             const int y = (int) (d->done / d->raw_w);
             uint16_t *row = d->small ? d->crxrow + (y % 3) * d->src_w : d->crxrow;
             int u0 = fos_port_us();
-            if (d->small == 2 ? crxhw->row(y, row) < 0 : fos_crx_row(d->crx, row) < 0)
+            if (d->small == 2 || d->full_hw ? crxhw->row(y, row) < 0 : fos_crx_row(d->crx, row) < 0)
             { fail(d, "can't decode this CR3 (damaged?)"); return; }
             int u1 = fos_port_us();
             if (d->small) small_row(d, row + d->col0);
@@ -4369,13 +4410,20 @@ static void log_times(struct fos_dev *d)
                  d->us_row / 1000, d->us_scatter / 1000);
         fos_port_log(msg);
     }
+    else if (d->full_hw)
+    {
+        snprintf(msg, sizeof(msg), "dev: frame %d: the full raw by Canon's decoder: read %d ms, decode %d us, "
+                 "rows copied and unpacked %ld ms, into the print %ld ms", d->frame, d->sm_read_ms, d->sm_dec_us,
+                 d->us_row / 1000, d->us_scatter / 1000);
+        fos_port_log(msg);
+    }
     else if (d->crx_reads)
     {
         snprintf(msg, sizeof(msg), "dev: frame %d: from the %s raw by M-Film's decoder: %ld ms (card reads in it: %d ms)",
                  d->frame, d->small ? "small" : "full", d->us_row / 1000, d->crx_read_ms);
         fos_port_log(msg);
     }
-    if (d->crx_reads && d->small != 2)
+    if (d->crx_reads && d->small != 2 && !d->full_hw)
     {
         snprintf(msg, sizeof(msg), "dev: frame %d: the CR3 decoder read the card %d times (%d KB at a time), %d ms of the read time above",
                  d->frame, d->crx_reads, d->crx_buf / 1024, d->crx_read_ms);
@@ -4444,6 +4492,7 @@ static int dev_step(struct fos_dev *d, int budget_ms)
                     int cr3 = read_at(d, 0, sig, 12) && !memcmp(sig + 4, "ftyp", 4) && !memcmp(sig + 8, "crx ", 4);
                     if (cr3 ? parse_cr3(d) < 0 : (parse_tiff(d) < 0 || parse_ljpeg(d) < 0)) return -1;
                     fos_port_log("dev: open: headers read");
+                    if (cr3 && d->crx && !d->small) full_hw(d);     /* before setup_maps takes the big print's memory */
                     if (setup_maps(d) < 0) return -1;
                     fos_port_log("dev: open: maps made");
                 }

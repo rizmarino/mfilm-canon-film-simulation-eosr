@@ -268,7 +268,10 @@ int fos_port_small_raw(void);
  * w x h image: 0 when every row is decoded and ready, with the file read's ms and the decode's us;
  * < 0 and a reason in why (for the log) when it wasn't, and the darkroom decodes the track itself.
  * row: row y's w samples, 16 bits each; 0 ok. release: the memory goes (after the frame, or
- * when a frame stops part way). None registered: the darkroom's own decoder. */
+ * when a frame stops part way). None registered: the darkroom's own decoder.
+ * eosr.35: the same hook decodes the FULL raw for a Medium, Large or Full print (the port tells the track
+ * by w x h: the R's is 6888 x 4546), asked before the big print takes its memory; release then also gives
+ * back the port's output buffer (the R: Canon's own develop buffer). */
 struct fos_crxhw
 {
     int (*decode)(void *f, unsigned off, unsigned len, const uint8_t *cmp1, int cmp1_len, int w, int h,

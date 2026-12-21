@@ -2170,7 +2170,7 @@ void fos_port_yield(void)
 }
 
 #ifdef CONFIG_R
-/* ---- Canon's CRX decoder for a CR3's small raw (eosr.33; fos_dev.h, struct fos_crxhw)
+/* ---- Canon's CRX decoder for a CR3's small raw (eosr.33) and its full raw (eosr.35); fos_dev.h, struct fos_crxhw
  *
  * A Small print is made from the CR3's small raw (1624 x 1080, lossless CRX), and Canon's own decoder
  * decodes that in ~2 ms where M-Film's takes ~1 s: ALGSMGR_StartDecodeForInner, the call Canon's in-camera
@@ -2183,7 +2183,21 @@ void fos_port_yield(void)
  * The sample is read by FIO into uncached shoot memory (DMA), the output is read cached after a D-cache
  * clean + invalidate of each row. A timeout (no callback in 3 s) leaks both buffers (the engine may still
  * write them) and the decoder isn't asked again until the camera restarts.
- * ML/DARKROOM/NOHWDEC.TXT: Canon's decoder not used (the small raw decoded by M-Film's own);
+ *
+ * The full raw (eosr.35: Medium, Large and Full prints), 6888 x 4546: the same call (pm_fmDevelop's) at
+ * Canon's pitch, 6896 samples (DsDefine +0x28), Id 6 (init flag mgr+0x13C); camera-proven bit-exact in main
+ * ML's v5.128 probe (25-27 ms, playback and photo LiveView). Its output, 54,861,128 B, is bigger than any
+ * piece of shoot memory (32 MB at most), so it goes where Canon's own RAW processing puts it: Canon's develop
+ * buffer "Mem1Place" (SRM request 0x4C; main ML src/crxmem_r.c, ~/ml/ghidra/notes/crxdec-mem-desk.md),
+ * asked for only when SRM's bitmap says the grant is immediate (otherwise the request parks, or asserts),
+ * held for one frame's rows and always given back (release: the frame's end, or a frame stopped or failed).
+ * It is in the 2nd GB, uncached only, where only 32-bit word reads are safe (a byte read froze the camera),
+ * so each row is copied out a word at a time into a row buffer before fos_dev_unpack14 sees it. The ~33 MB
+ * sample goes into contiguous shoot memory (its cached alias cleaned + invalidated first, so no dirty line
+ * can be written back over what the card's DMA put there) and is freed as soon as the callback says the
+ * decode is done, before the darkroom takes the big print's memory. A decode timeout leaks the sample AND
+ * keeps Mem1Place (the engine may still write it): Canon's RAW processing then needs a restart.
+ * ML/DARKROOM/NOHWDEC.TXT: Canon's decoder not used at all (small and full raw by M-Film's own);
  * ML/DARKROOM/NOSMALL.TXT: Small prints from the full raw, as before eosr.33. Read at each darkroom run. */
 #include <exmem.h>
 #define CH_MGR    0x5A80                   /* algsmgr's manager pointer (DAT_e066b110) [decomp] */
@@ -2192,6 +2206,17 @@ void fos_port_yield(void)
 #define CH_H      1080
 #define CH_PITCH  (CH_W * 14 / 8)          /* Canon's pitch for the small raw (DsDefine +0x240): 2842 B a line */
 #define CH_OUT    (CH_PITCH * CH_H)        /* 3,069,360 B */
+#define CH_FW     6888                     /* the full raw */
+#define CH_FH     4546
+#define CH_FPX    6896                     /* Canon's pitch for it (DsDefine +0x28), in samples */
+#define CH_FPITCH (CH_FPX * 14 / 8)        /* 12,068 B a line */
+#define CH_FOUT   (CH_FPITCH * CH_FH)      /* 54,861,128 B */
+#define CH_FCB    (CH_FW * 14 / 8 * CH_FH) /* the size its callback reports: 54,797,484 (camera, v5.128) */
+#define CH_SRM    0x5124                   /* *(0x5124) = the RscMgr / SRM object [ROM DAT_e04ebccc] */
+#define CH_BITMAP 0x35F28                  /* SRM's allocated-id bitmap, 4 words [ROM DAT_e04504b8] */
+#define CH_WAITP  0x6FBC                   /* -> SRM's waiter array, a word an id */
+#define CH_REQ4C  ((void (*)(int, void *, void *)) 0xE04EB8D5)          /* Mem1Place request [ROM] */
+#define CH_FREE4C ((void (*)(uint32_t, void *, void *)) 0xE04EB91F)     /* Mem1Place give-back [ROM] */
 #define NOHWDEC_FILE "ML/DARKROOM/NOHWDEC.TXT"
 #define NOSMALL_FILE "ML/DARKROOM/NOSMALL.TXT"
 typedef int (*ch_inner_t)(void *smp, uint32_t smp_size, void *out, uint32_t pitch_px, uint32_t x, uint32_t y,
@@ -2202,11 +2227,19 @@ typedef int (*ch_inner_t)(void *smp, uint32_t smp_size, void *out, uint32_t pitc
 static int ch_nohw, ch_nosmall;            /* the card's switches, read at each darkroom run */
 static int ch_dead;                        /* a decode timed out this boot: not asked again */
 static int ch_tries;                       /* decodes started this boot: the first few log their steps */
-static struct semaphore *ch_sem;
+static int ch_nomem1;                      /* Mem1Place: a request parked, a give-back unconfirmed or a decode timed
+                                            * out this boot: not asked again (the full raw by M-Film's decoder) */
+static int ch_parked;                      /* a parked request: its late grant is given back when seen */
+static int ch_mlog;                        /* Mem1Place grants this boot: the first few log take and give */
+static struct semaphore *ch_sem, *ch_msem;
 static volatile uint32_t ch_a, ch_b, ch_n;
 static volatile uint64_t ch_t;
-static struct memSuite *ch_S, *ch_O;       /* the sample's and the output's shoot memory */
-static uint32_t ch_out;                    /* the output, cached alias, while a frame holds it */
+static volatile uint32_t ch_ma, ch_ms, ch_mn, ch_mfn;
+static struct memSuite *ch_S, *ch_O;       /* the sample's and the (small raw's) output's shoot memory */
+static uint32_t ch_out;                    /* the small raw's output, cached alias, while a frame holds it */
+static uint32_t ch_mem1;                   /* Mem1Place, while a frame holds the full raw's rows in it */
+static uint32_t *ch_rowbuf;                /* a full-raw row, copied out of Mem1Place */
+static int ch_rows, ch_copy_us;            /* the full raw's rows copied out, and the time that took */
 
 static void ch_cb(void *ctx, uint32_t a, uint32_t b)       /* in algsmgr's decode task */
 {
@@ -2214,8 +2247,19 @@ static void ch_cb(void *ctx, uint32_t a, uint32_t b)       /* in algsmgr's decod
     give_semaphore(ch_sem);
 }
 
+/* both from the RscMgr task: record and wake, nothing else */
+static void ch_mcb(void *ctx, uint32_t a, uint32_t s) { ch_ma = a; ch_ms = s; ch_mn++; give_semaphore(ch_msem); }
+static void ch_mfcb(void *ctx, uint32_t z) { ch_mfn++; give_semaphore(ch_msem); }
+
 static uint32_t ch_be32(const uint8_t *p) { return (uint32_t) p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 static int ch_ram(uint32_t p) { return p >= 0x1000 && p < 0x40000000 && !(p & 3); }
+static int ch_bit(int id) { return (MEM(CH_BITMAP + 4 * (id >> 5)) >> (id & 31)) & 1; }
+
+/* the darkroom's 40 ms rule in a loop of our own */
+static void ch_tick(int *t)
+{
+    if (get_ms_clock() - *t >= 40) { fos_port_yield(); *t = get_ms_clock(); }
+}
 
 /* clean + invalidate the D-cache lines of a range (DCCIMVAC), then a DSB (as a word: the module is built for armv5te) */
 static void ch_dcache_ci(uint32_t a, uint32_t n)
@@ -2234,12 +2278,164 @@ static struct memSuite *ch_alloc(uint32_t size, uint32_t *unc)
     return s;
 }
 
-static void ch_free(void)
+/* Mem1Place back to Canon (main ML crxmem_give): 0 = Canon confirmed */
+static int ch_mem_give(uint32_t a, const char *when)
+{
+    while (take_semaphore(ch_msem, 1) == 0) ;
+    ch_mfn = 0;
+    CH_FREE4C(a, ch_mfcb, (void *) 0xF05);
+    int to = take_semaphore(ch_msem, 2000);
+    if (to)
+    {
+        ch_nomem1 = 1;
+        dbg("crxhw: Mem1Place %x give-back (%s) not confirmed in 2 s: restart before Canon RAW processing", a, when);
+    }
+    else if (ch_mlog <= 3)
+        dbg("crxhw: Mem1Place %x given back (%s); bitmap %x %x", a, when, MEM(CH_BITMAP), MEM(CH_BITMAP + 4));
+    return to ? -1 : 0;
+}
+
+/* a request that parked earlier and was granted since: give it back */
+static void ch_parked_check(void)
+{
+    if (!ch_parked || !ch_mn) return;
+    ch_parked = 0;
+    dbg("crxhw: the parked Mem1Place request was granted late (%x): giving it back", ch_ma);
+    ch_mem_give(ch_ma, "late grant");
+}
+
+/* SRM's state says a Mem1Place request is granted at once (main ML crxmem_take's gates): 0, or why not */
+static int ch_mem_gates(char *why, int why_size)
+{
+    uint32_t o = MEM(CH_SRM), w = MEM(CH_WAITP);
+    if (!ch_ram(o)) { snprintf(why, why_size, "no SRM (%x)", o); return -1; }
+    int mode = MEM(o + 0x150);
+    if (RECORDING) { snprintf(why, why_size, "recording"); return -1; }
+    if (mode != 0 && mode != 2 && mode != 3 && mode != 5) { snprintf(why, why_size, "SRM mode %d", mode); return -1; }
+    if (ch_bit(0x12) || ch_bit(0x2C) || ch_bit(0x31))
+    { snprintf(why, why_size, "Canon's develop buffer in use (%x %x)", MEM(CH_BITMAP), MEM(CH_BITMAP + 4)); return -1; }
+    if (w && (!ch_ram(w) || MEM(w + 0x48))) { snprintf(why, why_size, "a waiter on Canon's develop buffer"); return -1; }
+    return 0;
+}
+
+/* Canon's develop buffer (main ML crxmem_take): 0 = ch_mem1 holds it */
+static int ch_mem_take(char *why, int why_size)
+{
+    if (ch_mem_gates(why, why_size) < 0) return -1;
+    uint32_t o = MEM(CH_SRM);
+    int mode = MEM(o + 0x150);
+    while (take_semaphore(ch_msem, 1) == 0) ;
+    ch_mn = 0; ch_ma = ch_ms = 0;
+    uint64_t t0 = get_us_clock();
+    CH_REQ4C(0, ch_mcb, (void *) 0xF05);
+    if (take_semaphore(ch_msem, 2000) != 0)
+    {
+        ch_parked = 1; ch_nomem1 = 1;
+        dbg("crxhw: Mem1Place request parked (no answer in 2 s; SRM mode %d, bitmap %x %x): restart before Canon RAW processing",
+            mode, MEM(CH_BITMAP), MEM(CH_BITMAP + 4));
+        snprintf(why, why_size, "Canon's develop buffer request parked");
+        return -1;
+    }
+    int us = (int) (get_us_clock() - t0);
+    ch_mlog++;
+    if (ch_mlog <= 3)
+        dbg("crxhw: Mem1Place %x +%x in %d us; SRM mode %d, bitmap %x %x %x %x", ch_ma, ch_ms, us, mode,
+            MEM(CH_BITMAP), MEM(CH_BITMAP + 4), MEM(CH_BITMAP + 8), MEM(CH_BITMAP + 12));
+    if ((ch_ma & 0xFFF) || ch_ms < CH_FOUT || ch_ma < 0x40000000 || ch_ma > 0xBFFFFFFF - ch_ms)
+    {
+        snprintf(why, why_size, "odd grant %x +%x", ch_ma, ch_ms);
+        ch_mem_give(ch_ma, "odd grant");
+        return -1;
+    }
+    ch_mem1 = ch_ma;
+    return 0;
+}
+
+/* everything a frame holds goes: shoot memory, the row buffer, Mem1Place back to Canon */
+static void ch_free(const char *when)
 {
     if (ch_O) shoot_free_suite(ch_O);
     if (ch_S) shoot_free_suite(ch_S);
     ch_O = ch_S = 0;
     ch_out = 0;
+    if (ch_rowbuf) { fos_port_free(ch_rowbuf); ch_rowbuf = 0; }
+    if (ch_mem1) { uint32_t a = ch_mem1; ch_mem1 = 0; ch_mem_give(a, when); }
+}
+
+/* the full raw into Canon's develop buffer: the common gates passed (ch_decode) */
+static int ch_full(void *f, unsigned off, unsigned len, const uint8_t *cmp1, int cmp1_len, uint32_t m, uint32_t c,
+                   int *read_ms, int *dec_us, char *why, int why_size)
+{
+#define CH_NO(...) do { snprintf(why, why_size, __VA_ARGS__); goto no; } while (0)
+    uint32_t st = MEM(m + 0x10), sbuf = 0;
+    if (ch_nomem1) { snprintf(why, why_size, "Canon's develop buffer not asked again: restart"); return -1; }
+    if (len < (1 << 20) || len > (48 << 20)) { snprintf(why, why_size, "sample of %d B", (int) len); return -1; }
+    if (MEM(m + 0x58) != CH_FW) { snprintf(why, why_size, "width table %d", MEM(m + 0x58)); return -1; }
+    if (MEM(m + 0x118) || MEM(st + 0x1C)) { snprintf(why, why_size, "decoder busy"); return -1; }
+    if (!MEM(m + 0x13C) && MEM(c + 8) + MEM(c + 0xC) - MEM(c + 0x14) < 0x2000) { snprintf(why, why_size, "codec work area nearly full"); return -1; }
+    if (!f) { snprintf(why, why_size, "no file"); return -1; }
+    if (ch_mem_gates(why, why_size) < 0) return -1;         /* before reading 33 MB for nothing */
+    if (!ch_msem) ch_msem = create_named_semaphore("fos_mem1", 0);
+    if (!ch_msem) { snprintf(why, why_size, "no semaphore"); return -1; }
+
+    uint32_t slen = (len + 4095) & ~4095;
+    if (!(ch_S = ch_alloc(slen + 4096, &sbuf))) CH_NO("no %d KB for the sample", (int) (slen >> 10));
+    uint32_t cbuf = sbuf + slen;
+    /* no dirty cached line over the sample: written back later, it would land on what the card's DMA put there */
+    int t = get_ms_clock();
+    for (uint32_t o = 0; o < slen + 4096; o += 256 * 1024)
+    {
+        ch_dcache_ci((uint32_t) CACHEABLE(sbuf) + o, MIN(256 * 1024, slen + 4096 - o));
+        ch_tick(&t);
+    }
+    if (ch_tries < 3) dbg("crxhw: full raw: sample %d B to %x; reading", (int) len, sbuf);
+    /* the sample, by DMA into the uncached buffer, 4 MB at a time, from the frame's own open file (the darkroom
+     * seeks before its next read); the CMP1 beside it */
+    int t0 = get_ms_clock();
+    uint32_t got = 0;
+    if (FIO_SeekSkipFile(f, off, SEEK_SET) == (int) off)
+        while (got < len)
+        {
+            uint32_t k = MIN(len - got, 4 << 20);
+            if (FIO_ReadFile(f, (void *) (sbuf + got), k) != (int) k) break;
+            got += k;
+            ch_tick(&t);
+        }
+    *read_ms = get_ms_clock() - t0;
+    if (got != len) CH_NO("read %d of %d B", (int) got, (int) len);
+    for (int i = 0; i < cmp1_len; i++) ((volatile uint8_t *) cbuf)[i] = cmp1[i];
+    /* the output: Canon's develop buffer, asked for only now (held as briefly as can be) */
+    if (ch_mem_take(why, why_size) < 0) goto no;
+    /* busy again? (Canon's playback may have started one meanwhile) */
+    if (MEM(m + 0x118) || MEM(st + 0x1C)) CH_NO("decoder busy");
+    if (ch_tries < 3) dbg("crxhw: full raw read in %d ms; Canon's decoder starts (init %d, work %x of %x+%x)", *read_ms,
+                          MEM(m + 0x13C), MEM(c + 0x14), MEM(c + 8), MEM(c + 0xC));
+    ch_tries++;
+    while (take_semaphore(ch_sem, 1) == 0) ;
+    ch_n = 0;
+    uint64_t u0 = get_us_clock();
+    int rc = CH_START_INNER((void *) sbuf, len, (void *) ch_mem1, CH_FPX, 0, 0, (void *) cbuf, cmp1_len, ch_cb, (void *) 0xF05, 0, 0);
+    if (rc & 1) CH_NO("start refused (%d)", rc);
+    if (take_semaphore(ch_sem, 3000) != 0)          /* > algsmgr's own 1000 ms timer */
+    {
+        ch_dead = 1; ch_nomem1 = 1;
+        dbg("crxhw: full raw: no callback in 3 s: Mem1Place %x kept, sample left alone: restart before Canon RAW processing", ch_mem1);
+        ch_S = 0; ch_mem1 = 0;                      /* leaked: the engine may still write them */
+        snprintf(why, why_size, "no callback in 3 s: restart the camera");
+        return -1;
+    }
+    *dec_us = (int) (ch_t - u0);
+    if (ch_a != ch_mem1 || ch_b != CH_FCB) CH_NO("error callback %x %d", ch_a, ch_b);
+    /* decoded: the sample's memory goes now, before the darkroom takes the big print's */
+    shoot_free_suite(ch_S); ch_S = 0;
+    if (!(ch_rowbuf = fos_port_alloc(CH_FPITCH))) CH_NO("no memory for a row");
+    ch_rows = 0; ch_copy_us = 0;
+    return 0;
+no:
+    msleep(10);
+    ch_free("not decoded");
+    return -1;
+#undef CH_NO
 }
 
 static int ch_decode(void *f, unsigned off, unsigned len, const uint8_t *cmp1, int cmp1_len, int w, int h,
@@ -2247,22 +2443,28 @@ static int ch_decode(void *f, unsigned off, unsigned len, const uint8_t *cmp1, i
 {
 #define CH_NO(...) do { snprintf(why, why_size, __VA_ARGS__); goto no; } while (0)
     uint32_t sbuf = 0, obuf = 0;
+    ch_parked_check();
     if (ch_nohw) { snprintf(why, why_size, "off, " NOHWDEC_FILE); return -1; }
     if (ch_dead) { snprintf(why, why_size, "it timed out earlier: restart the camera"); return -1; }
-    if (ch_S || ch_O) { snprintf(why, why_size, "still holding a frame"); return -1; }
-    /* the CMP1: the R's small raw exactly (its width picks the decoder; another asserts) */
-    if (w != CH_W || h != CH_H || cmp1_len < 32 || cmp1_len > 64 || ch_be32(cmp1 + 8) != CH_W || ch_be32(cmp1 + 12) != CH_H
+    if (ch_S || ch_O || ch_mem1) { snprintf(why, why_size, "still holding a frame"); return -1; }
+    /* the CMP1: the R's small or full raw exactly (its width picks the decoder; another asserts) */
+    const int full = w == CH_FW && h == CH_FH;
+    if (!full && (w != CH_W || h != CH_H))
+    { snprintf(why, why_size, "not the R's small or full raw"); return -1; }
+    if (cmp1_len < 32 || cmp1_len > 64 || ch_be32(cmp1 + 8) != (uint32_t) w || ch_be32(cmp1 + 12) != (uint32_t) h
         || cmp1[0x18] != 14 || cmp1[0x19] >> 4 != 4 || (cmp1[0x1A] & 0xF))
-    { snprintf(why, why_size, "not the R's small raw"); return -1; }
-    if (len < 4096 || len > (8 << 20)) { snprintf(why, why_size, "sample of %d B", (int) len); return -1; }
+    { snprintf(why, why_size, full ? "not the R's full raw" : "not the R's small raw"); return -1; }
     uint32_t m = MEM(CH_MGR), c = MEM(CH_CTX);
     if (!ch_ram(m) || !ch_ram(c) || !ch_ram(MEM(m + 0x10))) { snprintf(why, why_size, "no algsmgr (%x %x)", m, c); return -1; }
+    if (!ch_sem) ch_sem = create_named_semaphore("fos_crxhw", 0);
+    if (!ch_sem) { snprintf(why, why_size, "no semaphore"); return -1; }
+    if (full) return ch_full(f, off, len, cmp1, cmp1_len, m, c, read_ms, dec_us, why, why_size);
+
+    if (len < 4096 || len > (8 << 20)) { snprintf(why, why_size, "sample of %d B", (int) len); return -1; }
     uint32_t st = MEM(m + 0x10);
     if (MEM(m + 0x5C) != CH_W || MEM(m + 0x58) == CH_W) { snprintf(why, why_size, "width table %d %d", MEM(m + 0x58), MEM(m + 0x5C)); return -1; }
     if (MEM(m + 0x118) || MEM(st + 0x1C)) { snprintf(why, why_size, "decoder busy"); return -1; }
     if (!MEM(m + 0x140) && MEM(c + 8) + MEM(c + 0xC) - MEM(c + 0x14) < 0x2000) { snprintf(why, why_size, "codec work area nearly full"); return -1; }
-    if (!ch_sem) ch_sem = create_named_semaphore("fos_crxhw", 0);
-    if (!ch_sem) { snprintf(why, why_size, "no semaphore"); return -1; }
     while (take_semaphore(ch_sem, 1) == 0) ;
 
     uint32_t slen = (len + 4095) & ~4095;
@@ -2306,13 +2508,32 @@ static int ch_decode(void *f, unsigned off, unsigned len, const uint8_t *cmp1, i
     return 0;
 no:
     msleep(10);
-    ch_free();
+    ch_free("not decoded");
     return -1;
 #undef CH_NO
 }
 
 static int ch_row(int y, uint16_t *out)
 {
+    if (ch_mem1 && ch_rowbuf)
+    {
+        /* the full raw: row y out of Canon's develop buffer, 32-bit word reads only (no bytes, no memcpy there) */
+        if (y < 0 || y >= CH_FH) return -1;
+        uint64_t t = get_us_clock();
+        const volatile uint32_t *s = (const volatile uint32_t *) (ch_mem1 + (uint32_t) y * CH_FPITCH);
+        uint32_t *d = ch_rowbuf;
+        int i = 0;
+        for (; i + 4 <= CH_FPITCH / 4; i += 4)
+        {
+            uint32_t a0 = s[i], a1 = s[i + 1], a2 = s[i + 2], a3 = s[i + 3];
+            d[i] = a0; d[i + 1] = a1; d[i + 2] = a2; d[i + 3] = a3;
+        }
+        for (; i < CH_FPITCH / 4; i++) d[i] = s[i];
+        ch_copy_us += (int) (get_us_clock() - t);
+        ch_rows++;
+        fos_dev_unpack14((const uint8_t *) ch_rowbuf, out, CH_FW);
+        return 0;
+    }
     if (!ch_out || y < 0 || y >= CH_H) return -1;
     uint32_t a = ch_out + y * CH_PITCH;
     ch_dcache_ci(a, CH_PITCH);
@@ -2320,7 +2541,15 @@ static int ch_row(int y, uint16_t *out)
     return 0;
 }
 
-static void ch_release(void) { ch_free(); }
+static void ch_release(void)
+{
+    if (ch_mem1 && ch_mlog <= 3)
+    {
+        int ms = ch_copy_us / 1000, kb = ch_rows * (CH_FPITCH / 4) / 256;
+        dbg("crxhw: full raw: %d rows copied out of Mem1Place in %d ms (%d KB/s)", ch_rows, ms, ms ? kb * 1000 / ms : 0);
+    }
+    ch_free(ch_rows >= CH_FH ? "frame done" : "frame stopped");
+}
 
 static const struct fos_crxhw ch_crxhw = { ch_decode, ch_row, ch_release };
 
@@ -2332,9 +2561,13 @@ static void ch_switches(void)
     ch_nohw = FIO_GetFileSize(NOHWDEC_FILE, &size) == 0;
     ch_nosmall = FIO_GetFileSize(NOSMALL_FILE, &size) == 0;
     fos_dev_crxhw(&ch_crxhw);
+    ch_parked_check();
     dbg("darkroom: Small prints from %s%s", ch_nosmall ? "the full raw (" NOSMALL_FILE ")" : "the CR3's small raw, by ",
         ch_nosmall ? "" : ch_dead ? "M-Film's decoder (Canon's timed out this boot)"
                         : ch_nohw ? "M-Film's decoder (" NOHWDEC_FILE ")" : "Canon's decoder");
+    dbg("darkroom: Medium and Large prints from the full raw, by %s",
+        ch_nohw ? "M-Film's decoder (" NOHWDEC_FILE ")" : ch_dead ? "M-Film's decoder (Canon's timed out this boot)"
+        : ch_nomem1 ? "M-Film's decoder (Canon's develop buffer: restart the camera)" : "Canon's decoder, into Canon's develop buffer");
 }
 #endif
 
