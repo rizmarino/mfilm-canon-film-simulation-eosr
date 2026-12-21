@@ -254,4 +254,31 @@ struct fos_hwdec
 };
 void fos_dev_hwdec(const struct fos_hwdec *h);
 
+/* A Small print from a CR3's small raw (eosr.33): every EOS R CR3 carries, beside the full raw, a
+ * lossless 1624 x 1080 CRX image of the whole picture (Canon's own downscale, no masked border,
+ * mosaic G R / B G from its top left), enough for the 720 x 480 print and ~1/20 of the work.
+ * fos_port_small_raw says whether the darkroom may use it: the weak default says yes, on a computer
+ * unless the environment has FOS_SMALLRAW=0 (the camera: ML/DARKROOM/NOSMALL.TXT says no).
+ * Medium, Large and Full prints, and CR2s, are made from the full raw as before. */
+int fos_port_small_raw(void);
+
+/* Canon's hardware CRX decoder for that small raw, where a port has one (the EOS R, filmroll.c).
+ * decode: the track's sample (off, len in the frame's file f, as fos_port_open opened it: read it there,
+ * no second open; the darkroom seeks before its own next read), its CMP1 header (cmp1_len bytes), a
+ * w x h image: 0 when every row is decoded and ready, with the file read's ms and the decode's us;
+ * < 0 and a reason in why (for the log) when it wasn't, and the darkroom decodes the track itself.
+ * row: row y's w samples, 16 bits each; 0 ok. release: the memory goes (after the frame, or
+ * when a frame stops part way). None registered: the darkroom's own decoder. */
+struct fos_crxhw
+{
+    int (*decode)(void *f, unsigned off, unsigned len, const uint8_t *cmp1, int cmp1_len, int w, int h,
+                  int *read_ms, int *dec_us, char *why, int why_size);
+    int (*row)(int y, uint16_t *out);
+    void (*release)(void);
+};
+void fos_dev_crxhw(const struct fos_crxhw *h);
+/* n samples out of a line in Canon's MEM1 packing (14 bits each, a bitstream read from the lowest
+ * bit of the first byte up), as Canon's CRX decoder writes them */
+void fos_dev_unpack14(const uint8_t *src, uint16_t *out, int n);
+
 #endif

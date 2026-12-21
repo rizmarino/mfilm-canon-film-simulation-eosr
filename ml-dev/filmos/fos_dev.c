@@ -23,6 +23,8 @@
 #ifdef FOS_DEV_TEST
 #include <stdlib.h>
 void fos_dev_test_sample(int x, int y, int v);
+#elif !defined(CONFIG_MAGICLANTERN)
+#include <stdlib.h>                 /* getenv: FOS_SMALLRAW on a computer (fos_port_small_raw) */
 #endif
 
 static int u16le(const uint8_t *p) { return p[0] | p[1] << 8; }
@@ -465,6 +467,18 @@ struct fos_dev
     int file_at;                        /* where the card's file stands, -1 if not known (refill) */
     long hw_n, hw_lin, hw_lin2, hw_ras, hw_ras2;
     int hw_sw[4], hw_l[4], hw_r[4];
+
+    /* a Small print from the CR3's small raw (parse_cr3, eosr.33): 1 by the darkroom's own decoder,
+     * 2 by Canon's (fos_dev_crxhw); 0: from the full raw */
+    int small;
+    int src_w, col0;                    /* the decoder's rows, and their first column in the picture (1: G R -> R G) */
+    int gref_w, gref_h;                 /* the sensor's picture area, which the grain is scaled by, whichever raw is read */
+    int sm_trak;                        /* the small raw's track + 1 (0: none); logged as crx_extract.py names it, trak<n> from 0 */
+    unsigned sm_off, sm_size;           /* its sample in the file */
+    uint8_t sm_cmp1[64];
+    int sm_cmp1_len;
+    int sm_read_ms, sm_dec_us;          /* Canon's decoder: its file read and its decode */
+    int sm_held;                        /* Canon's decoder holds this frame's rows (released at the end) */
 };
 
 /* Which raw rows are red-green: LibRaw has every Canon here RGGB from the
@@ -833,6 +847,7 @@ static int parse_cr3(struct fos_dev *d)
     int best_len = 0, best_w = 0;
     unsigned best_off = 0, best_size = 0, meta_off = 0, meta_size = 0;
     unsigned from = moov_s;
+    d->sm_trak = 0;
     for (int n = 0; n < 8 && box_find(d, from, moov_e, "trak", &a, &b); n++)
     {
         unsigned so = 0, ssz = 0;
@@ -843,6 +858,14 @@ static int parse_cr3(struct fos_dev *d)
             {
                 int w = (int) be32(cmp1 + 8);
                 if (w > best_w) { best_w = w; best_off = so; best_size = ssz; best_len = len; memcpy(best_cmp1, cmp1, len); }
+                /* the EOS R's small raw: 1624 x 1080, 14 bits, 4 planes, no wavelet levels (as Canon's decoder
+                 * takes it too: filmroll.c gates the same) */
+                if (w == 1624 && be32(cmp1 + 12) == 1080 && len >= 32 && len <= (int) sizeof(d->sm_cmp1) && cmp1[0x18] == 14
+                    && cmp1[0x19] >> 4 == 4 && !(cmp1[0x1A] & 0xF) && !d->sm_trak)
+                {
+                    d->sm_trak = n + 1; d->sm_off = so; d->sm_size = ssz; d->sm_cmp1_len = len;
+                    memcpy(d->sm_cmp1, cmp1, len);
+                }
             }
             else if (!vid && ssz >= 64 && ssz < (1 << 20)) { meta_off = so; meta_size = ssz; }
         }
@@ -896,6 +919,30 @@ static int parse_cr3(struct fos_dev *d)
     }
     const char *err = 0;
     int w = 0, hh = 0;
+    /* a Small print (no bigger one asked for) takes the small raw, where there is one and the sensor's
+     * picture area is known (its grain is scaled by that, as from the full raw) */
+    d->small = 0; d->col0 = 0; d->src_w = 0;
+    if (d->want_big == FOS_SIZE_S && d->sm_trak && d->crop_l >= 0 && d->crop_w >= 64 && d->crop_h >= 64 && fos_port_small_raw())
+    {
+        d->crx = fos_crx_open(d->sm_cmp1, d->sm_cmp1_len, d->sm_off, d->sm_size, crx_rd, d, &w, &hh, &err);
+        if (d->crx && w == 1624 && hh == 1080)
+        {
+            d->small = 1;
+            d->gref_w = d->crop_w; d->gref_h = d->crop_h;
+            /* the whole image is picture, no masked columns (the black is the frame's own, black_fixed); its
+             * mosaic is G R / B G from the top left, so the picture starts a column in, on red, and is as wide
+             * as the even number of columns left */
+            d->src_w = w; d->col0 = 1;
+            d->wide = w - 2; d->high = hh; d->clrs = 1; d->bits = fos_crx_bits(d->crx);
+            d->crop_l = 0; d->crop_t = 0; d->crop_w = w - 2; d->crop_h = hh;
+            d->ob_l = d->ob_r = 0;
+            d->crx_buf = fos_crx_bufsize(d->crx);
+            d->slices[0] = 0;
+            return 1;
+        }
+        if (d->crx) fos_crx_close(d->crx);
+        d->crx = 0; err = 0;
+    }
     d->crx = fos_crx_open(best_cmp1, best_len, best_off, best_size, crx_rd, d, &w, &hh, &err);
     if (!d->crx) return fail(d, err ? err : "can't read this CR3");
     d->wide = w; d->high = hh; d->clrs = 1; d->bits = fos_crx_bits(d->crx);
@@ -1124,6 +1171,7 @@ static int setup_maps(struct fos_dev *d)
         d->ob_l = 0; d->ob_r = d->crop_l - 1;
     }
     if (d->ob_r > d->crop_l - 20) d->ob_r = d->crop_l - 20;
+    if (!d->small) { d->gref_w = d->crop_w; d->gref_h = d->crop_h; }    /* the small raw's: parse_cr3 */
     d->rphase = row_phase(d->raw_w, d->raw_h);
     int portrait = d->orient == 6 || d->orient == 8;
     d->rows_axis_x = portrait;
@@ -2047,19 +2095,92 @@ static void hw_end(struct fos_dev *d)
     d->hw_bpp = 0;
 }
 
+/* Canon's CRX decoder for a CR3's small raw (fos_dev_crxhw), and whether the small raw may be used */
+static const struct fos_crxhw *crxhw;
+void fos_dev_crxhw(const struct fos_crxhw *h) { crxhw = h; }
+
+__attribute__((weak)) int fos_port_small_raw(void)
+{
+#ifdef CONFIG_MAGICLANTERN            /* a camera's build: its port says (the R: NOSMALL.TXT) */
+    return 1;
+#else
+    const char *e = getenv("FOS_SMALLRAW");
+    return !e || atoi(e) != 0;
+#endif
+}
+
+void fos_dev_unpack14(const uint8_t *s, uint16_t *out, int n)
+{
+    int i = 0;
+    for (; i + 4 <= n; i += 4, s += 7)
+    {
+        out[i]     = (uint16_t) (s[0] | (s[1] & 0x3F) << 8);
+        out[i + 1] = (uint16_t) (s[1] >> 6 | s[2] << 2 | (s[3] & 0x0F) << 10);
+        out[i + 2] = (uint16_t) (s[3] >> 4 | s[4] << 4 | (s[5] & 0x03) << 12);
+        out[i + 3] = (uint16_t) (s[5] >> 2 | s[6] << 6);
+    }
+    for (int b = 0; i < n; i++, b += 14)
+    {
+        unsigned v = 0;
+        for (int k = 0; k < 14; k++) v |= (unsigned) (s[(b + k) >> 3] >> ((b + k) & 7) & 1) << k;
+        out[i] = (uint16_t) v;
+    }
+}
+
+/* the small raw's rows from Canon's decoder, where the port has it: tried once a frame, the darkroom's own
+ * decoder (already open) doing the work if it says no */
+static void small_hw(struct fos_dev *d)
+{
+    char msg[256], why[64];
+    const char *name = strrchr(d->cr2, '/');
+    name = name ? name + 1 : d->cr2;
+    why[0] = 0;
+    if (crxhw)
+    {
+        int t0 = fos_port_ms();
+        int rc = crxhw->decode(d->f, d->sm_off, d->sm_size, d->sm_cmp1, d->sm_cmp1_len, d->src_w, d->high,
+                               &d->sm_read_ms, &d->sm_dec_us, why, sizeof(why));
+        d->file_at = -1;                        /* it read the file: our next read seeks */
+        if (rc == 0)
+        {
+            d->small = 2;
+            d->sm_held = 1;
+            snprintf(msg, sizeof(msg), "dev: %s: Small print from the small raw (trak%d, %d x %d, %u KB): Canon's decoder, "
+                     "read %d ms, decode %d us, %d ms in all", name, d->sm_trak - 1, d->src_w, d->high, d->sm_size / 1024,
+                     d->sm_read_ms, d->sm_dec_us, fos_port_ms() - t0);
+            fos_port_log(msg);
+            return;
+        }
+        why[sizeof(why) - 1] = 0;
+    }
+    snprintf(msg, sizeof(msg), "dev: %s: Small print from the small raw (trak%d, %d x %d, %u KB): M-Film's decoder%s%s%s",
+             name, d->sm_trak - 1, d->src_w, d->high, d->sm_size / 1024, crxhw ? " (Canon's said no: " : "",
+             crxhw ? why : "", crxhw ? ")" : "");
+    fos_port_log(msg);
+}
+
+/* the frame's rows are in: Canon's decoder lets its memory go */
+static void small_release(struct fos_dev *d)
+{
+    if (d->sm_held && crxhw) crxhw->release();
+    d->sm_held = 0;
+}
+
 /* decode about n samples straight into the print's sums */
 static void decode(struct fos_dev *d, long n)
 {
     if (d->crx)
     {
-        /* a CR3: whole rows, each straight from the decoder into the print's sums */
+        /* a CR3: whole rows, each straight from the decoder into the print's sums (the small raw: from
+         * Canon's decoder's memory when it decoded the frame, and a column in, col0) */
         while (n > 0 && d->done < d->total)
         {
             if (d->sx != 0) { fail(d, "CR3 row out of step"); return; }
             int u0 = fos_port_us();
-            if (fos_crx_row(d->crx, d->crxrow) < 0) { fail(d, "can't decode this CR3 (damaged?)"); return; }
+            if (d->small == 2 ? crxhw->row((int) (d->done / d->raw_w), d->crxrow) < 0 : fos_crx_row(d->crx, d->crxrow) < 0)
+            { fail(d, "can't decode this CR3 (damaged?)"); return; }
             int u1 = fos_port_us();
-            scatter(d, d->crxrow, d->raw_w);
+            scatter(d, d->crxrow + d->col0, d->raw_w);
             d->us_row += u1 - u0;
             d->us_scatter += fos_port_us() - u1;
             d->done += d->raw_w;
@@ -2535,6 +2656,7 @@ void fos_dev_free(struct fos_dev *d)
     plate_drop();
     if (!d) return;
     if (d->hw_bpp) hwdec->release();
+    small_release(d);
     if (d->f) fos_port_close(d->f);
     if (d->crx) fos_crx_close(d->crx);
     fos_port_free(d->crxrow);
@@ -2944,7 +3066,7 @@ static FOS_HOT __attribute__((noinline)) void finish_lut(const uint16_t *pos, ui
  * the frame's width -- 3648 on a 6D, its 5472 x 3648 frame's short side (#104, #186) */
 FOS_INLINE int grain_ref(const struct fos_dev *d)
 {
-    return d->crop_w < d->crop_h ? d->crop_w : d->crop_h;
+    return d->gref_w < d->gref_h ? d->gref_w : d->gref_h;
 }
 
 /* the clump's sigma on a print w pixels wide, 1/256 of a pixel: the film stock's grain_size
@@ -3724,7 +3846,7 @@ static int wide_grain(const struct fos_dev *d, const struct fos_look *L, uint8_t
     /* the strength as grain_strength has it: the stock's, the lab's normal, the spread paid back */
     float ksq = 0;
     for (int i = -R; i <= R; i++) { float q = wg.k[i < 0 ? -i : i] / 4096.0f; ksq += q * q; }
-    const int grain = (int) (L->grain * 255 * GRAIN_GAIN * 256 / ksq) * grain_resolve(bw, grain_half_w(d->crop_w, d->crop_h, d->rows_axis_x)) >> 8;
+    const int grain = (int) (L->grain * 255 * GRAIN_GAIN * 256 / ksq) * grain_resolve(bw, grain_half_w(d->gref_w, d->gref_h, d->rows_axis_x)) >> 8;
     if (!grain) return 1;
     const int32_t *rowp[2 * WIDE_R_MAX + 1][4];
     for (int j = -R; j <= R; j++)
@@ -3864,7 +3986,7 @@ static FOS_HOT __attribute__((noinline)) void stage_finish(struct fos_dev *d, in
     grain_taps(c, &q3, &q2, &q1, &q0);
     /* the clump is the print's own width's, as the enlargement's is: the screen print is only
      * FOS_PRINT_W wide on a landscape frame, and a portrait or cropped one is narrower still */
-    int grain = grain_strength(L->grain, pw, grain_half_w(d->crop_w, d->crop_h, d->rows_axis_x), q3, q2, q1, q0);
+    int grain = grain_strength(L->grain, pw, grain_half_w(d->gref_w, d->gref_h, d->rows_axis_x), q3, q2, q1, q0);
     if (grain) finish_grain(o + 3 * px0, pw, pw, d->seed, grain, L->mono, px0, y, q3, q2, q1, q0);
 }
 
@@ -4089,7 +4211,7 @@ static FOS_HOT __attribute__((noinline)) void big_finish(struct fos_dev *d, int 
     {
     int c = grain_clump(L, bw, grain_ref(d)), q3, q2, q1, q0;
     grain_taps(c, &q3, &q2, &q1, &q0);
-    int grain = grain_strength(L->grain, bw, grain_half_w(d->crop_w, d->crop_h, d->rows_axis_x), q3, q2, q1, q0);
+    int grain = grain_strength(L->grain, bw, grain_half_w(d->gref_w, d->gref_h, d->rows_axis_x), q3, q2, q1, q0);
     if (grain) finish_grain(rgb, bw, bw, d->seed, grain, L->mono, 0, y, q3, q2, q1, q0);
     }
     stamp_row(d->smask[1], d->sm_w[1], d->sm_h[1], rgb, bw, d->bh, y, L->mono);
@@ -4156,7 +4278,21 @@ static void log_times(struct fos_dev *d)
              d->frame, t[ST_OPEN] + t[ST_DECODE], t[ST_KEY] + t[ST_EXPOSE] + t[ST_GLOW], t[ST_FINISH], t[ST_JPEG],
              t[ST_QUANT] + t[ST_DITHER], t[ST_BIG], d->big ? d->bw : 0, d->big ? d->bh : 0, t[ST_WRITE]);
     fos_port_log(msg);
-    if (d->crx_reads)
+    if (d->small == 2)
+    {
+        /* which raw and which decoder made the print, and what that took */
+        snprintf(msg, sizeof(msg), "dev: frame %d: from the small raw (trak%d) by Canon's decoder: read %d ms, decode %d us, "
+                 "rows unpacked %ld ms, into the print %ld ms", d->frame, d->sm_trak - 1, d->sm_read_ms, d->sm_dec_us,
+                 d->us_row / 1000, d->us_scatter / 1000);
+        fos_port_log(msg);
+    }
+    else if (d->crx_reads)
+    {
+        snprintf(msg, sizeof(msg), "dev: frame %d: from the %s raw by M-Film's decoder: %ld ms (card reads in it: %d ms)",
+                 d->frame, d->small ? "small" : "full", d->us_row / 1000, d->crx_read_ms);
+        fos_port_log(msg);
+    }
+    if (d->crx_reads && d->small != 2)
     {
         snprintf(msg, sizeof(msg), "dev: frame %d: the CR3 decoder read the card %d times (%d KB at a time), %d ms of the read time above",
                  d->frame, d->crx_reads, d->crx_buf / 1024, d->crx_read_ms);
@@ -4240,8 +4376,11 @@ static int dev_step(struct fos_dev *d, int budget_ms)
                 }
                 if (d->crx)
                 {
-                    d->crxrow = fos_port_alloc(d->raw_w * 2);       /* a CR3's rows come from its decoder, not from this buffer */
-                    if (!d->crxrow) return fail_mem(d, d->raw_w * 2);
+                    /* a CR3's rows come from its decoder, not from this buffer; the small raw's are 2 columns wider than the picture */
+                    int rw = d->src_w > d->raw_w ? d->src_w : d->raw_w;
+                    d->crxrow = fos_port_alloc(rw * 2);
+                    if (!d->crxrow) return fail_mem(d, rw * 2);
+                    if (d->small) small_hw(d);
                 }
                 else
                 {
@@ -4281,6 +4420,7 @@ static int dev_step(struct fos_dev *d, int budget_ms)
                 if (d->done >= d->total)
                 {
                     hw_end(d);
+                    small_release(d);
                     crumb(d, "decoded, closing the CR3");
                     if (d->big) big_guards(d, "after decoding");
 #ifdef FOS_FULL

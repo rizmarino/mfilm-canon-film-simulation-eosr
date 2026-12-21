@@ -83,6 +83,51 @@ static int hw_px(int i)
 static void hw_release(void) { }
 static const struct fos_hwdec hw_standin = { hw_decode, hw_px, hw_release };
 
+/* FOS_CRXHW=1: a stand-in for Canon's CRX decoder of the small raw (the EOS R's, filmroll.c): the whole
+ * track decoded at once (with fos_crx) into a frame in Canon's MEM1 packing, 14 bits a sample, and served
+ * row by row through fos_dev_unpack14 as the camera serves Canon's. The print must come out as from the
+ * darkroom's own decoder. FOS_CRXHW=no: it refuses, and the darkroom decodes the track itself. */
+#include "../fos_crx.h"
+static uint8_t *crxhw_frame;
+static int crxhw_w, crxhw_h, crxhw_pitch;
+static int crxhw_rd(void *ctx, unsigned off, void *buf, int n)
+{
+    if (fseek(ctx, (long) off, SEEK_SET)) return 0;
+    return (int) fread(buf, 1, (size_t) n, ctx);
+}
+static int crxhw_decode(void *f, unsigned off, unsigned len, const uint8_t *cmp1, int cmp1_len, int w, int h,
+                        int *read_ms, int *dec_us, char *why, int why_size)
+{
+    if (!strcmp(getenv("FOS_CRXHW"), "no")) { snprintf(why, why_size, "the stand-in refuses (FOS_CRXHW=no)"); return -1; }
+    const char *err = 0;
+    int cw = 0, ch = 0;
+    struct fos_crx *c = fos_crx_open(cmp1, cmp1_len, off, len, crxhw_rd, f, &cw, &ch, &err);
+    if (!c || cw != w || ch != h) { snprintf(why, why_size, "%s", err ? err : "size"); if (c) fos_crx_close(c); return -1; }
+    crxhw_w = w; crxhw_h = h; crxhw_pitch = w * 14 / 8;
+    crxhw_frame = calloc((size_t) crxhw_pitch * h + 8, 1);
+    uint16_t *row = malloc((size_t) w * 2);
+    for (int y = 0; y < h; y++)
+    {
+        if (fos_crx_row(c, row) < 0) { snprintf(why, why_size, "row %d", y); break; }
+        uint8_t *o = crxhw_frame + (size_t) y * crxhw_pitch;
+        for (int x = 0; x < w; x++)
+            for (int k = 0; k < 14; k++)
+                if (row[x] >> k & 1) o[(x * 14 + k) >> 3] |= (uint8_t) (1 << ((x * 14 + k) & 7));
+    }
+    free(row);
+    fos_crx_close(c);
+    *read_ms = 1; *dec_us = 2;
+    return why[0] ? -1 : 0;
+}
+static int crxhw_row(int y, uint16_t *out)
+{
+    if (!crxhw_frame || y < 0 || y >= crxhw_h) return -1;
+    fos_dev_unpack14(crxhw_frame + (size_t) y * crxhw_pitch, out, crxhw_w);
+    return 0;
+}
+static void crxhw_release(void) { free(crxhw_frame); crxhw_frame = 0; }
+static const struct fos_crxhw crxhw_standin = { crxhw_decode, crxhw_row, crxhw_release };
+
 static int load_u16(const char *path)
 {
     FILE *f = fopen(path, "rb");
@@ -163,6 +208,7 @@ int main(int argc, char **argv)
     if (getenv("FOS_LUT_DIR")) fos_dev_cache(getenv("FOS_LUT_DIR"));
     if (getenv("FOS_MIX")) { fos_dev_cache(""); fos_dev_table(film); }
     if (getenv("FOS_HWDEC")) fos_dev_hwdec(&hw_standin);
+    if (getenv("FOS_CRXHW")) fos_dev_crxhw(&crxhw_standin);
     int t0 = fos_port_ms(), steps = 0, p = 0;
     struct fos_dev *d = fos_dev_start(argv[a], argv[a + 1], film, 1, "2026-10-22 17:45", "2.8");
     /* FOS_JPEG: the full-colour frame as a JPEG too, as the camera writes it to DCIM */
