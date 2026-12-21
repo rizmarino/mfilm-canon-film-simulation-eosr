@@ -2,7 +2,9 @@
 
 Develops the rolls on an M-Film card with the camera's own darkroom code (`../fos_dev.c`), so the
 prints have the in-camera look: the film's colour tables from the card, its glow and its grain.
-Reads CR2 and CR3 (the EOS R's RAW; not C-RAW). Linux, or any POSIX system with a C compiler.
+Reads CR2 and CR3 (the EOS R's RAW; not C-RAW). Linux, or any POSIX system with a C compiler; and
+Windows 10 (1903) or later, cross-built from Linux with llvm-mingw: `make windows` gives a static
+`out/win/mfdark.exe` (prints byte-identical to Linux's at Small, Large and Full).
 
 It only reads the card. Prints go to a folder of their own: one per roll (`R007 Nov28 Portra400/`),
 holding a JPEG per frame (named after its RAW), `SHEET.JPG` (the contact sheet), a copy of the roll's

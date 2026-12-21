@@ -38,8 +38,17 @@
 #include <dirent.h>
 #include <errno.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOGDI                           /* its OPAQUE isn't fos_gfx.h's */
+#include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+#include <direct.h>
+#else
 #include <sys/wait.h>
 #include <sys/sysinfo.h>
+#endif
 #include "../fos.h"
 #include "../fos_dev.h"
 #include "../fos_jpeg.h"
@@ -48,11 +57,93 @@
 #define MFILM_VERSION "dev"
 #endif
 
+/* ---------------------------------------------------------------- Windows (llvm-mingw / mingw-w64)
+ * No fork there: a frame's process is mfdark.exe again, run with the same command line and
+ * MFDARK_FRAME=roll:frame in its environment, and it develops that one frame (frame_child). No
+ * signals either: --worker stops on a line "cancel" on stdin, or Ctrl+C / Ctrl+Break in a console,
+ * as it does on SIGTERM / SIGINT. Paths are UTF-8 (the .exe's manifest asks for the UTF-8 code
+ * page) with '/' between folders: the arguments' backslashes are turned round. */
+#ifdef _WIN32
+#define WIFEXITED(st) 1
+#define WEXITSTATUS(st) (st)
+#define WIFSIGNALED(st) 0
+#define WTERMSIG(st) 0
+#define mkdir(p, mode) _mkdir(p)
+#define path_ncmp _strnicmp                    /* C:/ and c:/ are the same folder */
+
+static void slashes(char *s) { for (; *s; s++) if (*s == '\\') *s = '/'; }
+
+/* realpath: the final path (links followed), '/' between folders, none at the end; 0 when it isn't there */
+static char *win_realpath(const char *path, char *out)
+{
+    char buf[4096];
+    const char *s = buf;
+    DWORD n = 0;
+    HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, 0);
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        n = GetFinalPathNameByHandleA(h, buf, sizeof(buf), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        CloseHandle(h);
+    }
+    else if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return 0;
+    if (n > 0 && n < sizeof(buf))
+    {
+        if (!strncmp(buf, "\\\\?\\UNC\\", 8)) { buf[6] = '\\'; s = buf + 6; }      /* \\?\UNC\srv\share: \\srv\share */
+        else if (!strncmp(buf, "\\\\?\\", 4)) s = buf + 4;
+    }
+    else if (!_fullpath(buf, path, sizeof(buf))) return 0;
+    snprintf(out, 4096, "%s", s);
+    slashes(out);
+    size_t l = strlen(out);
+    while (l > 1 && out[l - 1] == '/') out[--l] = 0;
+    return out;
+}
+#define realpath win_realpath
+
+/* scandir, from opendir / readdir */
+static int (*scandir_cmp)(const struct dirent **, const struct dirent **);
+static int scandir_q(const void *a, const void *b) { return scandir_cmp((const struct dirent **) a, (const struct dirent **) b); }
+static int win_scandir(const char *dir, struct dirent ***list, void *filter,
+                       int (*cmp)(const struct dirent **, const struct dirent **))
+{
+    (void) filter;
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    int n = 0, cap = 16;
+    struct dirent **v = malloc(cap * sizeof(*v)), *e;
+    while (v && (e = readdir(d)))
+    {
+        if (n == cap)
+        {
+            struct dirent **nv = realloc(v, (cap *= 2) * sizeof(*v));
+            if (!nv) break;
+            v = nv;
+        }
+        if (!(v[n] = malloc(sizeof(*e)))) break;
+        memcpy(v[n++], e, sizeof(*e));
+    }
+    closedir(d);
+    if (!v) return -1;
+    scandir_cmp = cmp;
+    if (cmp) qsort(v, (size_t) n, sizeof(*v), scandir_q);
+    *list = v;
+    return n;
+}
+#define scandir win_scandir
+#else
+#define path_ncmp strncmp
+#endif
+
 /* ---------------------------------------------------------------- --worker: JSON lines for a GUI */
 
 #define WORKER_PROTO 1
 static int worker;                      /* --worker: every line on stdout is one JSON object (WORKER.md) */
 static int cur_roll, cur_frame;         /* what this process is developing, for its events */
+static int frame_child, child_quiet;    /* Windows: this is a frame's process (MFDARK_FRAME), quiet until it develops */
+#ifdef _WIN32
+static int child_roll, child_frame;
+#endif
 
 /* one event at a time, written with a single write(): a frame's process and mfdark's own share the
  * pipe, and a write under PIPE_BUF bytes isn't split up by another */
@@ -120,8 +211,14 @@ static void jflush(void)
     int n = jover ? 0 : jlen;
     while (n > 0)
     {
+#ifdef _WIN32
+        /* one WriteFile: the frames' processes write to the same pipe, and a write isn't split */
+        DWORD w = 0;
+        if (!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), b, (DWORD) n, &w, 0) || !w) break;
+#else
         ssize_t w = write(1, b, (size_t) n);
         if (w < 0) { if (errno == EINTR) continue; break; }
+#endif
         b += w; n -= (int) w;
     }
     jlen = 0; jover = 0;
@@ -156,6 +253,7 @@ static void say(int fatal, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
+    if (child_quiet && !fatal) return;      /* a frame's process: mfdark itself has said it */
     if (worker != 1) { fprintf(stderr, "%s\n", msg); return; }      /* --list-json: stdout is the document alone */
     jbegin_at(fatal ? "error" : "warning");
     if (fatal) jbool("fatal", 1);
@@ -172,9 +270,13 @@ static char model[32] = "Canon";
 
 int fos_port_ms()
 {
+#ifdef _WIN32
+    return (int) GetTickCount64();
+#else
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int) (t.tv_sec * 1000 + t.tv_nsec / 1000000);
+#endif
 }
 void *fos_port_alloc(int size) { return size > 0 ? malloc((size_t) size) : 0; }
 void fos_port_free(void *p) { free(p); }
@@ -199,10 +301,16 @@ static int on_card(const char *path)
         char *s = strrchr(p, '/');
         if (!s) { if (!getcwd(real, sizeof(real))) return 1; break; }
         if (s == p) { s[1] = 0; if (!realpath(p, real)) return 1; break; }
+#ifdef _WIN32
+        if (s == p + 2 && p[1] == ':') { s[1] = 0; if (!realpath(p, real)) return 1; break; }     /* C:/ */
+#endif
         *s = 0;
     }
+#ifdef _WIN32
+    slashes(real);
+#endif
     size_t n = strlen(root);
-    return !strncmp(real, root, n) && (real[n] == '/' || real[n] == 0);
+    return !path_ncmp(real, root, n) && (real[n] == '/' || real[n] == 0);
 }
 
 void *fos_port_open(const char *path, int write)
@@ -438,7 +546,12 @@ static int write_latent(const char *path, const uint8_t *lum)
     int ok = fwrite(lum, 1, LATENT_W * LATENT_H, f) == LATENT_W * LATENT_H;
     ok &= !fclose(f);
     /* renamed into place: a reader never sees half a picture */
+#ifdef _WIN32
+    if (ok && !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) ok = 0;     /* rename() won't replace */
+    if (!ok) { remove(tmp); return 0; }
+#else
     if (!ok || rename(tmp, path)) { remove(tmp); return 0; }
+#endif
     return 1;
 }
 
@@ -535,13 +648,20 @@ static int develop(const struct job *j, int size, int stamp, const char *thumb_p
     return 0;
 }
 
+static int mkdir1(const char *p)
+{
+    struct stat st;
+    if (!mkdir(p, 0777) || errno == EEXIST) return 0;
+    return !stat(p, &st) && S_ISDIR(st.st_mode) ? 0 : -1;      /* "C:" on Windows, say */
+}
+
 static int mkdirs(const char *path)
 {
     char p[1300];
     snprintf(p, sizeof(p), "%s", path);
     for (char *s = p + 1; *s; s++)
-        if (*s == '/') { *s = 0; if (mkdir(p, 0777) && errno != EEXIST) return -1; *s = '/'; }
-    return mkdir(p, 0777) && errno != EEXIST ? -1 : 0;
+        if (*s == '/') { *s = 0; if (mkdir1(p)) return -1; *s = '/'; }
+    return mkdir1(p);
 }
 
 static void copy_file(const char *from, const char *to)
@@ -628,19 +748,27 @@ static int load_films(const char *path)
 static int default_jobs(int size)
 {
     /* a Full frame takes about 300 MB, Large 80 */
+    long long per = size == 3 ? 320LL << 20 : size == 2 ? 96LL << 20 : 48LL << 20, cores, mem = 0;
+#ifdef _WIN32
+    MEMORYSTATUSEX ms = { .dwLength = sizeof(ms) };
+    cores = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (GlobalMemoryStatusEx(&ms)) mem = (long long) ms.ullAvailPhys;
+    if (cores > 32) cores = 32;                 /* the frames' processes are waited on 64 at most */
+#else
     struct sysinfo si;
-    long per = size == 3 ? 320L << 20 : size == 2 ? 96L << 20 : 48L << 20;
-    long cores = sysconf(_SC_NPROCESSORS_ONLN), mem = 0;
+    cores = sysconf(_SC_NPROCESSORS_ONLN);
     FILE *f = fopen("/proc/meminfo", "r");
     if (f)
     {
         char line[128];
+        long kb;
         while (fgets(line, sizeof(line), f))
-            if (sscanf(line, "MemAvailable: %ld kB", &mem) == 1) { mem *= 1024; break; }
+            if (sscanf(line, "MemAvailable: %ld kB", &kb) == 1) { mem = kb * 1024LL; break; }
         fclose(f);
     }
-    if (!mem && !sysinfo(&si)) mem = (long) si.freeram * si.mem_unit;
-    long j = mem / per - 1;
+    if (!mem && !sysinfo(&si)) mem = (long long) si.freeram * si.mem_unit;
+#endif
+    long long j = mem / per - 1;
     if (j > cores) j = cores;
     return j < 1 ? 1 : (int) j;
 }
@@ -808,6 +936,147 @@ static pid_t pids[MAX_FRAMES + 1];      /* by frame; the signal handler reads th
 static int t_start[MAX_FRAMES + 1], nos[MAX_FRAMES], nn, running, done, failed, skipped;
 static volatile sig_atomic_t cancel_sig;
 
+#ifdef _WIN32
+static HANDLE procs[MAX_FRAMES + 1];    /* by frame, beside pids */
+static HANDLE frames_job;               /* the frames' processes: they go if mfdark is killed */
+static HANDLE resume_thread;            /* the frame's process just made, still held */
+#define kill(pid, sig) win_kill(pid)
+static void win_kill(pid_t pid)
+{
+    for (int q = 1; q <= MAX_FRAMES; q++)
+        if (pids[q] == pid && procs[q]) TerminateProcess(procs[q], 128 + SIGTERM);
+}
+
+/* a frame's process: mfdark.exe again with the same command line, MFDARK_FRAME=roll:frame saying
+ * which frame (main's frame_child); stdout and stderr are this process's, so its events go out on
+ * the same pipe. Its pid, or -1 */
+static pid_t spawn_frame(int roll, int k)
+{
+    wchar_t exe[4096], val[32];
+    if (!GetModuleFileNameW(0, exe, 4096)) return -1;
+    if (!frames_job && (frames_job = CreateJobObjectW(0, 0)))
+    {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;
+        memset(&li, 0, sizeof(li));
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(frames_job, JobObjectExtendedLimitInformation, &li, sizeof(li));
+    }
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    HANDLE std[3] = { si.hStdInput, si.hStdOutput, si.hStdError };
+    for (int i = 0; i < 3; i++)
+        if (std[i] && std[i] != INVALID_HANDLE_VALUE) SetHandleInformation(std[i], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    swprintf(val, 32, L"%d:%d", roll, k);
+    SetEnvironmentVariableW(L"MFDARK_FRAME", val);
+    wchar_t *cl = _wcsdup(GetCommandLineW());
+    BOOL ok = cl && CreateProcessW(exe, cl, 0, 0, TRUE, CREATE_SUSPENDED, 0, 0, &si, &pi);
+    DWORD err = GetLastError();
+    SetEnvironmentVariableW(L"MFDARK_FRAME", 0);
+    free(cl);
+    if (!ok) { errno = err == ERROR_NOT_ENOUGH_MEMORY ? ENOMEM : EAGAIN; return -1; }
+    if (frames_job) AssignProcessToJobObject(frames_job, pi.hProcess);
+    resume_thread = pi.hThread;                 /* started by win_resume, after its frame_start */
+    procs[k] = pi.hProcess;
+    return (pid_t) pi.dwProcessId;
+}
+static void win_resume(void)
+{
+    if (!resume_thread) return;
+    ResumeThread(resume_thread);
+    CloseHandle(resume_thread);
+    resume_thread = 0;
+}
+
+/* frame q's process is through: its exit code in st */
+static void win_close(int q, int *st)
+{
+    DWORD code = 1;
+    GetExitCodeProcess(procs[q], &code);
+    *st = (int) code;
+    CloseHandle(procs[q]);
+    procs[q] = 0;
+}
+
+/* wait(): a frame's process that is through, its pid; -1 and EINTR after 100 ms (cancel_sig is
+ * looked at then), -1 and ECHILD when none runs */
+static pid_t win_wait(int *st)
+{
+    HANDLE hs[MAXIMUM_WAIT_OBJECTS];
+    int qs[MAXIMUM_WAIT_OBJECTS], n = 0;
+    for (int q = 1; q <= MAX_FRAMES && n < MAXIMUM_WAIT_OBJECTS; q++)
+        if (pids[q] > 0 && procs[q]) { hs[n] = procs[q]; qs[n++] = q; }
+    if (!n) { errno = ECHILD; return -1; }
+    DWORD w = WaitForMultipleObjects((DWORD) n, hs, FALSE, 100);
+    if (w >= WAIT_OBJECT_0 && w < WAIT_OBJECT_0 + (DWORD) n)
+    {
+        int q = qs[w - WAIT_OBJECT_0];
+        win_close(q, st);
+        return pids[q];
+    }
+    errno = EINTR;
+    return -1;
+}
+#define wait(st) win_wait(st)
+
+/* waitpid(pids[q], st, 0) */
+static pid_t win_waitpid(int q, int *st)
+{
+    if (!procs[q]) return -1;
+    WaitForSingleObject(procs[q], INFINITE);
+    win_close(q, st);
+    return pids[q];
+}
+
+/* --worker: a line "cancel" on stdin, or Ctrl+C / Ctrl+Break, is SIGTERM / SIGINT (main's loop
+ * sees cancel_sig within 100 ms and calls cancel_all) */
+static DWORD WINAPI stdin_watch(void *arg)
+{
+    (void) arg;
+    char buf[256], line[64];
+    int len = 0;
+    DWORD n;
+    while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), buf, sizeof(buf), &n, 0) && n > 0)
+        for (DWORD i = 0; i < n; i++)
+        {
+            if (buf[i] == '\n' || buf[i] == '\r')
+            {
+                line[len] = 0;
+                if (!strcmp(line, "cancel")) { cancel_sig = SIGTERM; return 0; }
+                len = 0;
+            }
+            else if (len < (int) sizeof(line) - 1) line[len++] = buf[i];
+        }
+    return 0;                                   /* stdin closed: nothing more can come */
+}
+static BOOL WINAPI on_console_ctrl(DWORD type)
+{
+    if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT && type != CTRL_CLOSE_EVENT) return FALSE;
+    cancel_sig = SIGINT;
+    return TRUE;
+}
+
+/* darkroom.log: appended to by every frame's process, each line whole (FILE_APPEND_DATA) */
+static FILE *open_log(const char *path)
+{
+    HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, 0);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int fd = _open_osfhandle((intptr_t) h, _O_WRONLY | _O_BINARY);
+    if (fd < 0) { CloseHandle(h); return 0; }
+    FILE *f = _fdopen(fd, "ab");
+    if (!f) _close(fd);
+    return f;
+}
+#else
+static FILE *open_log(const char *path) { return fopen(path, "a"); }
+#endif
+
 static void on_cancel(int sig)
 {
     cancel_sig = sig;
@@ -867,7 +1136,11 @@ static void cancel_all(void)
         {
             int st;
             pid_t p;
+#ifdef _WIN32
+            p = win_waitpid(q, &st);
+#else
             while ((p = waitpid(pids[q], &st, 0)) < 0 && errno == EINTR) {}
+#endif
             if (p > 0 && WIFEXITED(st) && !WEXITSTATUS(st)) { reap(p, st); continue; }       /* it was through */
             remove(js[q].jpeg);
             remove(js[q].work);
@@ -929,8 +1202,22 @@ int main(int argc, char **argv)
         }
     }
     if (optind != argc - 1) { usage(); return 2; }
-    snprintf(card_root, sizeof(card_root), "%s%s", argv[optind], argv[optind][strlen(argv[optind]) - 1] == '/' ? "" : "/");
-    if (worker == 1)
+    const char *card = argv[optind];
+#ifdef _WIN32
+    /* '/' between folders, as everything here joins paths with it */
+    static char card_w[1024], out_w[1024], tables_w[1024], films_w[1024];
+    const char **const pv[4] = { &card, &out, &tables, &films_file };
+    char *const pb[4] = { card_w, out_w, tables_w, films_w };
+    for (int i = 0; i < 4; i++)
+        if (*pv[i]) { snprintf(pb[i], 1024, "%s", *pv[i]); slashes(pb[i]); *pv[i] = pb[i]; }
+    /* a frame's process (spawn_frame): quiet until its frame is under way */
+    const char *fc = getenv("MFDARK_FRAME");
+    if (fc && sscanf(fc, "%d:%d", &child_roll, &child_frame) == 2 && child_frame >= 1 && child_frame <= MAX_FRAMES)
+        frame_child = child_quiet = 1;
+    if (jobs > 32) jobs = 32;                   /* win_wait's 64 handles */
+#endif
+    snprintf(card_root, sizeof(card_root), "%s%s", card, card[0] && card[strlen(card) - 1] == '/' ? "" : "/");
+    if (worker == 1 && !frame_child)
     {
         jbegin("hello");
         jint("proto", WORKER_PROTO);
@@ -939,12 +1226,19 @@ int main(int argc, char **argv)
         jstr("card", card_root);
         jend();
         /* SIGTERM / SIGINT stop the frames under way and take their files off (cancel_all) */
+#ifdef _WIN32
+        /* Windows: a line "cancel" on stdin, Ctrl+C / Ctrl+Break */
+        HANDLE t = CreateThread(0, 0, stdin_watch, 0, 0, 0);
+        if (t) CloseHandle(t);
+        SetConsoleCtrlHandler(on_console_ctrl, TRUE);
+#else
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = on_cancel;
         sigemptyset(&sa.sa_mask);
         sigaction(SIGTERM, &sa, 0);
         sigaction(SIGINT, &sa, 0);
+#endif
     }
 
     /* the films: the card's file, so the tables' numbers are the card's */
@@ -971,6 +1265,28 @@ int main(int argc, char **argv)
     if (scan_card() < 0) return 1;
     if (!nrolls) { say(1, "mfdark: no roll logs (DCIM/*/ROLL_nnn.TXT) on %s", card_root); return 1; }
 
+#ifdef _WIN32
+    if (frame_child)
+    {
+        /* the frame main's loop (in mfdark, the parent) picked: what fork's child does on Linux */
+        struct roll *r = 0;
+        for (int i = 0; i < nrolls; i++) if (rolls[i].number == child_roll) r = &rolls[i];
+        int film = r ? film_index(film_key ? film_key : r->film) : -1;
+        if (film < 0) return 1;
+        char dir[1300], work[1400], tp[1400], lp[1400];
+        roll_dir_of(dir, sizeof(dir), out, r, film);
+        snprintf(work, sizeof(work), "%s/.work", dir);
+        struct job *j = &js[child_frame];
+        if (frame_plan(r, child_frame, dir, work, film, 1, j, tp, sizeof(tp)) != PLAN_DEVELOP) return 1;
+        snprintf(lp, sizeof(lp), "%s/darkroom.log", dir);
+        log_file = open_log(lp);
+        child_quiet = 0;
+        if (worker) { cur_roll = r->number; cur_frame = child_frame; }
+        int e = develop(j, size, stamp, tp);
+        if (log_file) fclose(log_file);
+        return e;
+    }
+#endif
     if (list && worker)
     {
         list_json(out, film_key, worker == 2);
@@ -995,10 +1311,12 @@ int main(int argc, char **argv)
     if (!jobs) jobs = default_jobs(size);
     if (on_card(out)) { say(1, "mfdark: the prints can't go on the card: pick another folder with -o"); return 1; }
     int t_all = fos_port_ms();
+#ifndef _WIN32
     sigset_t block, was;
     sigemptyset(&block);
     sigaddset(&block, SIGTERM);
     sigaddset(&block, SIGINT);
+#endif
     for (int i = 0; i < nrolls; i++)
     {
         const struct roll *r = &rolls[i];
@@ -1024,9 +1342,12 @@ int main(int argc, char **argv)
         snprintf(work, sizeof(work), "%s/.work", dir);
         if (on_card(dir)) { say(1, "mfdark: the prints can't go on the card (-o)"); return 1; }
         if (mkdirs(work)) { say(1, "mfdark: can't make %s", work); return 1; }
+#ifdef _WIN32
+        SetFileAttributesA(work, FILE_ATTRIBUTE_HIDDEN);       /* .work is hidden on Linux by its name */
+#endif
         char lp[1400];
         snprintf(lp, sizeof(lp), "%s/darkroom.log", dir);
-        log_file = fopen(lp, "a");
+        log_file = open_log(lp);
         for (int k = 0; k < r->nlogs; k++)
         {
             const char *b = strrchr(r->logs[k], '/');
@@ -1126,6 +1447,11 @@ int main(int argc, char **argv)
             if (cancel_sig) cancel_all();
             fflush(stdout); fflush(stderr);
             if (log_file) fflush(log_file);
+#ifdef _WIN32
+            pid_t p = spawn_frame(r->number, k);
+            const char *how = "CreateProcess";
+#else
+            const char *how = "fork";
             /* held off while forking: the handler mustn't run in the frame's process, nor miss its pid */
             if (worker) sigprocmask(SIG_BLOCK, &block, &was);
             pid_t p = fork();
@@ -1141,27 +1467,35 @@ int main(int argc, char **argv)
                 }
                 _exit(develop(j, size, stamp, tp));
             }
+#endif
             if (p < 0)
             {
                 if (worker)
                 {
+#ifndef _WIN32
                     sigprocmask(SIG_SETMASK, &was, 0);
+#endif
                     char e[160];
-                    snprintf(e, sizeof(e), "fork: %s", strerror(errno));
+                    snprintf(e, sizeof(e), "%s: %s", how, strerror(errno));
                     jbegin("frame_end"); jint("roll", r->number); jint("frame", k); jstr("name", f->name); jbool("ok", 0);
                     jstr("error", e); jend();
                 }
-                else perror("fork");
+                else perror(how);
                 failed++;
                 continue;
             }
             pids[k] = p; t_start[k] = fos_port_ms(); running++;
             if (worker)
             {
+#ifndef _WIN32
                 sigprocmask(SIG_SETMASK, &was, 0);
+#endif
                 jbegin("frame_start"); jint("roll", r->number); jint("frame", k); jstr("name", f->name); jint("pid", p);
                 jstr("jpeg", j->jpeg); jend();
             }
+#ifdef _WIN32
+            win_resume();
+#endif
         }
         while (running > 0)
         {

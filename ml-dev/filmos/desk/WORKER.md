@@ -86,7 +86,7 @@ Order for each roll: `roll_start`, then per frame `frame_skip`, or `frame_start`
 | `latent` | `roll`, `frame`, `path`, `w` 360, `h` 240, `final` |
 | `frame_error` | `roll`, `frame`, `error`: why the darkroom gave the frame up ("no colour table for this film on the card", "CRX: bad mdat header", ...) |
 | `frame_made` | `roll`, `frame`, `jpeg`, `w`, `h` (the JPEG's), `size` (made), `wanted` |
-| `frame_end` | `roll`, `frame`, `name`, `ok`, `secs`; ok: `jpeg`, `thumb`; else `error` (killed by a signal, path too long, fork), or `exit` (after a `frame_error`), or `cancelled: true` |
+| `frame_end` | `roll`, `frame`, `name`, `ok`, `secs`; ok: `jpeg`, `thumb`; else `error` (killed by a signal, path too long, fork / CreateProcess), or `exit` (after a `frame_error`), or `cancelled: true` |
 | `roll_end` | `roll`, `developed`, `failed`, `skipped`, `sheet?` (SHEET.JPG written) |
 | `done` | `developed`, `failed`, `skipped`, `secs`, `exit` (the process's exit code: 1 if any frame failed) |
 
@@ -122,6 +122,14 @@ latent files taken off, each gets `frame_end` with `cancelled: true` (a frame th
 keeps its print and gets `ok: true`), then `cancelled` (`signal`, `developed`, `failed`) and mfdark
 exits 128 + the signal. Prints already made stay. SIGTERM to the whole process group works the same
 (mfdark still takes the files off); SIGKILL to mfdark leaves part-made files behind.
+
+**Windows** (`mfdark.exe`, `make windows`) has no signals: write a line `cancel` to mfdark's stdin
+(keep stdin a pipe for that; anything else on it is ignored, and stdin closing does nothing). It is
+SIGTERM there: the same events, `signal: 15`, exit code 143. Ctrl+C / Ctrl+Break in a console is
+SIGINT (`signal: 2`, exit 130). Killing mfdark.exe (TerminateProcess) takes its frames' processes
+with it (a job object) but leaves part-made files behind, as SIGKILL does. Its paths use `/`
+between folders (`C:/Users/...`) and are UTF-8. A frame's process is mfdark.exe again, so the
+`pid` of `frame_start` is that process's.
 
 ## Example
 
