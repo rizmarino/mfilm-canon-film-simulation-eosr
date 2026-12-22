@@ -417,6 +417,7 @@ static const struct item advanced_items[] =
     { N_("Screen colour"), IT_PAGE, PAGE_SCREEN, 0, 0, N_("Match these colours to what you see around you.") },
     { N_("Screen orientation"), IT_CHOICE, FS_SCR_FLIP, flip_choices, 4, N_("Auto follows the hinge. Set one if the screen shows the wrong way round.") },
     { N_("PLAY shows prints only"), IT_TOGGLE, FS_PLAYLOCK, 0, 0, N_("Canon's playback would show frames the darkroom hasn't developed.") },
+    { N_("Prints for Wi-Fi"), IT_TOGGLE, FS_WIFI, 0, 0, N_("A copy of each print beside its RAW: Canon's Wi-Fi sends both.") },
     { N_("Re-apply film settings"), IT_ACTION, FA_REAPPLY, 0, 0, N_("After changing picture style, white balance or ISO by hand.") },
     { N_("Debug log"), IT_TOGGLE, FS_DEBUG, 0, 0, N_("Writes ML/FILMROLL.LOG for troubleshooting.") },
 };

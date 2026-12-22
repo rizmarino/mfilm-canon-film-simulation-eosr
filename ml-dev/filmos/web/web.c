@@ -171,6 +171,7 @@ int fos_port_get(int s)
 {
     if (s == FS_SCR_FLIP && !swivel) return -1;
     if (s == FS_EXPSIM && !expsim) return -1;
+    if (s == FS_WIFI) return -1;                        /* no card of its own here */
     return s >= 0 && s < FS_COUNT ? settings[s] : 0;
 }
 void fos_port_set(int s, int v)

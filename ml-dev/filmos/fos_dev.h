@@ -239,6 +239,13 @@ int  fos_lab_dcim_dir(char *buf, int size, int roll, int film, const char *when)
  * the logs. frames: room for FOS_MAX_FRAMES to work in. Returns how many
  * files or folders couldn't be removed; -1 for the roll in the camera */
 int  fos_lab_delete(int roll, int whole, struct fos_lab_frame *frames);
+/* Prints for Wi-Fi (FS_WIFI): the print's JPEG copied beside its RAW, by the RAW's name (IMG_0102.CR2 ->
+ * IMG_0102.JPG), so the camera has the two as one RAW+JPEG picture and its Wi-Fi sends the print. A JPEG
+ * the camera made itself there is left as it is. 0 = there (or the camera's own is), < 0 = couldn't */
+int  fos_lab_twin(const char *jpeg, const char *raw);
+int  fos_lab_twin_path(char *buf, int size, const char *raw);           /* 0 if raw isn't a .CR2 / .CR3 */
+int  fos_lab_twin_ours(const char *raw);                                /* our copy is beside it */
+void fos_port_yield(void);                  /* the camera's other tasks get their moment (weak default: nothing) */
 
 
 /* Canon's own lossless JPEG decoder, for a port that has one (M-Film Core on the EOS M, a test):

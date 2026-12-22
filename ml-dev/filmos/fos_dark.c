@@ -625,6 +625,7 @@ void dark_draw()
 
 static int nqueue, qi;
 static char dcim_dir[128];              /* the roll's JPEG folder, or "" */
+static char cur_jpeg[160], cur_raw[96]; /* the frame in the tray's JPEG and RAW: its copy for Wi-Fi when it is done */
 static int roll_abort;                  /* this roll's folders couldn't be had: none of its frames is developed */
 static int failed_frames_roll;          /* how many of them this roll, for the one log line */
 static int nframes, fi, roll_ready;
@@ -787,7 +788,15 @@ static void next_job()
                 if (jpeg[0] && !f->missing && !cur_gone) fos_port_remove(jpeg);
             }
             int print_ok = fos_print_whole(path), jpeg_ok = !jpeg[0] || f->missing || fos_jpeg_whole(jpeg);
-            if (print_ok && jpeg_ok && !(zoom_bad && dv_size > FOS_SIZE_S)) continue;
+            if (print_ok && jpeg_ok && !(zoom_bad && dv_size > FOS_SIZE_S))
+            {
+                /* developed before: its copy for Wi-Fi, if it has none yet (developed before the setting was on) */
+                char twin[160];
+                if (fos_port_get(FS_WIFI) > 0 && jpeg[0] && !f->missing && !cur_gone
+                    && fos_lab_twin_path(twin, sizeof(twin), f->cr2) && fos_port_size(twin) < 0)
+                    fos_lab_twin(jpeg, f->cr2);
+                continue;
+            }
             if ((!print_ok && file_exists(path)) || (!jpeg_ok && file_exists(jpeg)))
             {
                 char msg[120];
@@ -856,6 +865,8 @@ static void next_job()
             if (done_frames >= total_frames) total_frames = done_frames + 1;
             dev = fos_dev_start(f->cr2, path, cur_film, f->no, f->when, f->fstop);
             if (dev && jpeg[0]) fos_dev_jpeg(dev, jpeg);
+            snprintf(cur_jpeg, sizeof(cur_jpeg), "%s", jpeg);
+            snprintf(cur_raw, sizeof(cur_raw), "%s", f->cr2);
             if (dev && dv_size > FOS_SIZE_S)
             {
                 /* the bigger print: the JPEG at that size, and a file to zoom into beside the print */
@@ -905,6 +916,8 @@ static void frame_finished(int ok)
         ms_per_frame[size] = done_frames - failed_frames < 3 ? took : (ms_per_frame[size] * 3 + took) / 4;
         snprintf(msg, sizeof(msg), "darkroom: roll %03d frame %d developed in %d ms, %d x %d", cur_roll, cur_frame, took, dv_w, dv_h);
         fos_port_log(msg);
+        /* its copy beside its RAW, for the camera's Wi-Fi (a whole JPEG only: one the card didn't take all of is gone) */
+        if (fos_port_get(FS_WIFI) > 0 && cur_jpeg[0] && fos_jpeg_whole(cur_jpeg)) fos_lab_twin(cur_jpeg, cur_raw);
         /* onto the paper, and into the row */
         char path[64];
         fos_lab_print_path(path, sizeof(path), cur_roll, cur_frame);

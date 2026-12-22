@@ -121,6 +121,7 @@ static CONFIG_INT("filmroll.focus",     focus_screen,     1);
 static CONFIG_INT("filmroll.leds",      leds_on_half,     1);
 static CONFIG_INT("filmroll.wind",      wind_mode,        1);   /* 0 off, 1 reminder (2, from before 0.2: locked the shutter; a reminder now) */
 static CONFIG_INT("filmroll.playlock",  play_lock,        1);
+static CONFIG_INT("filmroll.wifi",      wifi_prints,      1);   /* each print's JPEG also beside its RAW (Canon's Wi-Fi sends it) */
 static CONFIG_INT("filmroll.startup",   startup_picker,   2);   /* 0 off, 1 when no film, 2 always */
 static CONFIG_INT("filmroll.bootanim",  boot_anim,        1);
 static CONFIG_INT("filmroll.debug",     debug_log,        1);
@@ -2983,6 +2984,7 @@ static int *setting_var(int s)
         case FS_FSTOP:      return &manual_fstop;
         case FS_STARTUP:    return &startup_picker;
         case FS_PLAYLOCK:   return &play_lock;
+        case FS_WIFI:       return &wifi_prints;
         case FS_BOOTANIM:   return &boot_anim;
         case FS_DEBUG:      return &debug_log;
         case FS_MODE:       return &film_mode;

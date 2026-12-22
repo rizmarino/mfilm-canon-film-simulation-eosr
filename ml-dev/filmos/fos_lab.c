@@ -787,6 +787,89 @@ int fos_lab_frames(int roll, struct fos_lab_frame *frames, int max)
     return n;
 }
 
+/* ---------------------------------------------------------------- prints for Wi-Fi (FS_WIFI)
+ *
+ * A print's JPEG also beside its RAW, by the RAW's name: DCIM/100CANON/IMG_0102.CR2 -> IMG_0102.JPG.
+ * The camera's list of pictures only holds files in its own folders (three digits and five letters)
+ * under a number of their own, so a JPEG in one of ours (Sep0906 Portra400) is never in it; beside its
+ * RAW it is the JPEG of a RAW+JPEG picture. On the EOS R (eosr.40 probe) the camera's catalog
+ * (DCIM/CANONMSC/M3100.CTG) has the two as one picture at the next power-on, its playback shows the RAW,
+ * and its Wi-Fi sends both. A JPEG the camera made itself (shot RAW+JPEG) is never replaced or removed:
+ * ours say so in their EXIF (fos_jpeg.c, Software). */
+#define TWIN_TAG "M-FILM darkroom"
+
+int fos_lab_twin_path(char *buf, int size, const char *raw)
+{
+    const char *ext = raw ? strrchr(raw, '.') : 0;
+    int len = ext ? (int) (ext - raw) : 0;
+    buf[0] = 0;
+    if (!ext || (strcmp(ext, ".CR2") && strcmp(ext, ".CR3")) || len + 5 > size) return 0;
+    memcpy(buf, raw, len);
+    memcpy(buf + len, ".JPG", 5);
+    return 1;
+}
+
+static int jpeg_is_ours(const char *path)
+{
+    void *f = fos_port_open(path, 0);
+    if (!f) return 0;
+    char b[512];
+    int n = fos_port_read(f, b, sizeof(b));
+    fos_port_close(f);
+    int k = (int) sizeof(TWIN_TAG) - 1;
+    for (int i = 0; i + k <= n; i++)
+        if (!memcmp(b + i, TWIN_TAG, k)) return 1;
+    return 0;
+}
+
+int fos_lab_twin_ours(const char *raw)
+{
+    char twin[160];
+    return fos_lab_twin_path(twin, sizeof(twin), raw) && fos_port_size(twin) >= 0 && jpeg_is_ours(twin);
+}
+
+int fos_lab_twin(const char *jpeg, const char *raw)
+{
+    char twin[160], msg[200];
+    if (!fos_lab_twin_path(twin, sizeof(twin), raw)) return -1;
+    int size = fos_port_size(jpeg);
+    if (size < 4) return -1;
+    if (fos_port_size(twin) >= 0 && !jpeg_is_ours(twin))
+    {
+        snprintf(msg, sizeof(msg), "wifi: %s is the camera's own JPEG: left as it is", twin);
+        fos_port_log(msg);
+        return 0;
+    }
+    int t0 = fos_port_ms(), chunk = 64 * 1024;
+    uint8_t *buf = 0;
+    for (; !buf && chunk >= 8 * 1024; chunk /= 2) buf = fos_port_alloc(chunk);
+    chunk *= 2;                                         /* the size that was had */
+    void *in = buf ? fos_port_open(jpeg, 0) : 0;
+    void *out = in ? fos_port_open(twin, 1) : 0;
+    int done = 0, bad = !out;
+    while (!bad && done < size)
+    {
+        int n = fos_port_read(in, buf, size - done < chunk ? size - done : chunk);
+        if (n <= 0 || fos_port_write(out, buf, n) != n) bad = 1;
+        else done += n;
+        fos_port_yield();                               /* a card read and write: the camera's tasks get their turn */
+    }
+    if (out) fos_port_close(out);
+    if (in) fos_port_close(in);
+    if (buf) fos_port_free(buf);
+    if (bad || done != size)
+    {
+        if (out) fos_port_remove(twin);                 /* none rather than part of one */
+        snprintf(msg, sizeof(msg), "wifi: can't put a copy beside its RAW: %s (%d of %d bytes%s)", twin, done, size,
+                 !buf ? ", no memory" : !in ? ", print not read" : !out ? ", not made" : "");
+        fos_port_log(msg);
+        return -1;
+    }
+    snprintf(msg, sizeof(msg), "wifi: %s beside its RAW (%d KB, %d ms)", twin, (size + 1023) / 1024, fos_port_ms() - t0);
+    fos_port_log(msg);
+    return 0;
+}
+
 /* ---------------------------------------------------------------- deleting a roll */
 
 /* A folder of ours: the roll's prints (ML/DARKROOM/Rnnn: Fnn.BMP, Fnn.ZOM, SHEET.BMP),
@@ -857,6 +940,18 @@ int fos_lab_delete(int roll, int whole, struct fos_lab_frame *frames)
     }
     int failed = 0, dirs = 0;
     for (int i = 0; i < f.n; i++) failed += sweep(f.paths[i], roll, &dirs);
+    /* the copies of its prints beside their RAWs (Prints for Wi-Fi), ours only, whichever was asked:
+     * they are prints. The camera's own JPEG of a RAW+JPEG shot stays, as its RAW does with prints only */
+    {
+        int n = fos_lab_frames(roll, frames, FOS_MAX_FRAMES);
+        for (int i = 0; i < n; i++)
+        {
+            char twin[160];
+            if (frames[i].missing || !fos_lab_twin_ours(frames[i].cr2)) continue;
+            fos_lab_twin_path(twin, sizeof(twin), frames[i].cr2);
+            failed += remove_logged(twin);
+        }
+    }
     if (whole)
     {
         /* its frames, only those its logs list, by the names the darkroom

@@ -140,6 +140,9 @@ enum
                            has no file), or a FOS_LANG_ (fos_lang.h) + 1 */
     FS_CAM_LANG,        /* read only: the language of the camera's own menu as a FOS_LANG_, -1 where the port
                            can't tell */
+    FS_WIFI,            /* 1: each print's JPEG is also written beside its RAW (100CANON/IMG_0102.JPG next to
+                           IMG_0102.CR2), so the camera takes the two for a RAW+JPEG shot and its Wi-Fi sends
+                           the print; -1 where the port has no card of its own (the desktop): not shown */
     FS_COUNT
 };
 #define FOS_SCR_STEPS 6
