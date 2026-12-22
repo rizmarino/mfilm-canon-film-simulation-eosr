@@ -3076,39 +3076,129 @@ void fos_port_set(int s, int value)
  * power meanwhile (a battery run flat by a long roll), when it next starts. */
 #define DIM_FILE "ML/SETTINGS/FILMDIM.BIN"
 static int dim_saved = 0;               /* the brightness from before, 0: not dimmed */
+static int dim_which = 0;               /* the screen dimmed: 0 the rear screen (LCD), 1 the R's EVF */
+static int dim_check_at = 0;            /* ms when the main loop logs what the camera made of the request */
+static int dim_asked = 0;               /* the level asked for then */
+
+/* eosr.39: on the R ML's backlight_level is the wrong property (0x02040000 reads 0 there, so nothing ever dimmed,
+ * and ML refuses that write anyway). The R's own (ML core propvalues.c, from Canon's Brightness menu in ROM):
+ * 0x80000087 the rear screen 1..7, 0x800000BD the EVF 1..5, 4 bytes each. The screen in use is dimmed: the EVF
+ * when the eye sensor has the picture there (DispVram type 0x10), else the rear screen. Other cameras as before. */
+static int dim_max(int which) { return which ? 5 : 7; }
+static const char *dim_name(int which) { return which ? "EVF" : "rear screen"; }
+
+static int dim_level(int which)
+{
+#ifdef CONFIG_R
+    return (int) (which ? evf_brightness_r : lcd_brightness_r);
+#else
+    (void) which;
+    return backlight_level;
+#endif
+}
+
+static void dim_set(int which, int level)
+{
+#ifdef CONFIG_R
+    uint32_t v = (uint32_t) level;
+    prop_request_change(which ? PROP_EVF_BRIGHTNESS_R : PROP_LCD_BRIGHTNESS_R, &v, 4);
+#else
+    (void) which;
+    set_backlight_level(level);
+#endif
+}
+
+/* the screen showing the picture now: 0 rear, 1 EVF, -1 neither (HDMI, or not known) */
+static int dim_screen_now(int *type)
+{
+#ifdef CONFIG_R
+    int t = DISP_VRAM_STRUCT_PTR ? (int) DV_DISP_TYPE : -1;
+    *type = t;
+    return t < 0 ? -1 : (t & 0x10) ? 1 : (t & 1) ? 0 : -1;
+#else
+    *type = 0;
+    return 0;
+#endif
+}
 
 static void screen_dim(int on)
 {
-    if (on && !dim_saved && backlight_level > 1)
+    if (on && !dim_saved)
     {
-        uint8_t level = (uint8_t) backlight_level;
+        int type = 0, which = dim_screen_now(&type), level = which < 0 ? 0 : dim_level(which);
+        /* every reason it doesn't dim goes in the log (it used to fail silently on the R) */
+        if (which < 0) { dbg("screen: not dimmed: the picture is on neither screen (type %x)", type); return; }
+        if (level < 1 || level > dim_max(which))
+        {
+            dbg("screen: not dimmed: %s brightness reads %d, not 1..%d (not delivered?)", dim_name(which), level, dim_max(which));
+            return;
+        }
+        if (level == 1) { dbg("screen: not dimmed: %s brightness is already 1", dim_name(which)); return; }
+        uint8_t keep[2] = { (uint8_t) level, (uint8_t) which };
         FILE *f = FIO_CreateFile(DIM_FILE);
-        if (!f) return;                 /* nowhere to keep it: not dimmed */
-        FIO_WriteFile(f, &level, 1);
+        if (!f) { dbg("screen: not dimmed: can't write " DIM_FILE " (nowhere to keep %d)", level); return; }
+        FIO_WriteFile(f, keep, 2);
         FIO_CloseFile(f);
         dim_saved = level;
-        set_backlight_level(1);
-        dbg("screen: dimmed from %d", dim_saved);
+        dim_which = which;
+        dim_set(which, 1);
+        dim_asked = 1;
+        dim_check_at = get_ms_clock() + 700;
+        dbg("screen: dimmed: %s brightness %d -> 1 (type %x)", dim_name(which), dim_saved, type);
     }
-    else if (!on && dim_saved)
+    else if (on)
+        dbg("screen: not dimmed: already dimmed (%s from %d)", dim_name(dim_which), dim_saved);
+    else if (dim_saved)
     {
-        set_backlight_level(COERCE(dim_saved, 1, 7));
-        FIO_RemoveFile(DIM_FILE);
-        dbg("screen: brightness back to %d", dim_saved);
+        int level = COERCE(dim_saved, 1, dim_max(dim_which));
+        dim_set(dim_which, level);
+        dim_asked = level;
+        dim_check_at = get_ms_clock() + 700;
+        /* switching off: Canon may keep its settings before the request lands, so the file stays for the next
+         * start to check (screen_dim_recover writes the level again only if it didn't) */
+        if (!ml_shutdown_requested) FIO_RemoveFile(DIM_FILE);
+        dbg("screen: brightness back: %s %d%s", dim_name(dim_which), level, ml_shutdown_requested ? " (switching off: " DIM_FILE " kept)" : "");
         dim_saved = 0;
     }
 }
 
-/* at start: the camera went off dimmed */
+/* from the main loop: what the camera made of the last request */
+static void screen_dim_check()
+{
+    if (!dim_check_at || get_ms_clock() - dim_check_at < 0) return;
+    dim_check_at = 0;
+    int now = dim_level(dim_which);
+    dbg("screen: %s brightness now %d (asked %d)%s", dim_name(dim_which), now, dim_asked,
+        now == dim_asked ? "" : ": the camera didn't take it");
+}
+
+/* at start: the camera went off dimmed. Old files (one byte) are the rear screen's level. */
 static void screen_dim_recover()
 {
     int size = 0;
-    uint8_t *level = (uint8_t *) read_entire_file(DIM_FILE, &size);
-    if (!level) return;
-    if (size >= 1 && level[0] >= 2 && level[0] <= 7) dim_saved = level[0];
-    fio_free(level);
-    if (dim_saved) screen_dim(0);
-    else FIO_RemoveFile(DIM_FILE);
+    uint8_t *keep = (uint8_t *) read_entire_file(DIM_FILE, &size);
+    if (!keep) return;
+    int which = size >= 2 && keep[1] == 1 ? 1 : 0;
+    int level = size >= 1 ? keep[0] : 0;
+    fio_free(keep);
+    if (level < 2 || level > dim_max(which)) { FIO_RemoveFile(DIM_FILE); return; }
+    int now = dim_level(which);
+    if (now < 1 || now > dim_max(which))
+    {
+        /* not delivered (yet): ML refuses a write to a property it hasn't seen, so the file waits for next time */
+        dbg("screen: start: %s brightness reads %d: not put back to %d yet (" DIM_FILE " kept)", dim_name(which), now, level);
+        return;
+    }
+    if (now == level)
+    {
+        dbg("screen: start: %s brightness already back at %d", dim_name(which), level);
+        FIO_RemoveFile(DIM_FILE);
+        return;
+    }
+    dbg("screen: start: the camera went off dimmed (%s %d, was %d)", dim_name(which), now, level);
+    dim_saved = level;
+    dim_which = which;
+    screen_dim(0);
 }
 
 void fos_port_action(int action, int a, int b)
@@ -3492,6 +3582,85 @@ static void hud_clear()
     hud_all_stale();
 }
 
+#ifdef CONFIG_R
+/* eosr.39: on the R, Canon's screen is not held by canon_gui_disable_front_buffer() (on DIGIC 8 that is a flag ML
+ * keeps for itself, function_overrides.c), so "Hide Canon's graphics" hid nothing: with the HUD up, a half-press or
+ * AF-ON brought Canon's exposure readout and icons up over it. On the R the screen is put together from Ximr layers
+ * (compositor.c; ROM refreshVrmsSurface 0xE0701F4A -> setXimrParameter 0xE0701CBE turns each layer on or off from
+ * VMIX_LayersEnable[] at RAM 0x6F2BC every time Canon draws): layer 0 is Canon's GUI (LiveViewApp: the readout,
+ * icons, Q), layer 1 its LiveView AF frame (StartLiveViewAFFrameApp 0xE02E8AC2 turns it on, Stop 0xE02E8A3C off,
+ * through 0xE02BEC68; nothing else in the ROM writes the table after VMIX_InitializeScreen set every layer on),
+ * ML's own layer comes after them. So while the HUD holds Canon's screen, layer 0 goes off and the AF frame stays.
+ * Back on whenever the hold goes (Canon's menu, playback, a button, the film OS, the setting off); RAM only, so a
+ * restart has it on whatever happened. */
+extern struct MARV *VMIX_Layers[];
+extern uint32_t VMIX_LayersEnable[];
+extern struct dialog *LiveViewApp_dialog;
+static int canon_layer_off = 0;         /* we turned Canon's GUI layer off */
+static volatile int hud_key_seen = 0;   /* a button's event code while it was off (handle_filmroll_keys), for the log */
+
+static void canon_layer(int hide, const char *why)
+{
+    static int refused = 0, again = 0;
+    if (hide && !canon_layer_off)
+    {
+        /* ML draws into Canon's layer when it couldn't make its own: then ours would go too */
+        if (!VMIX_Layers[0] || !rgb_vram_info || VMIX_Layers[0] == rgb_vram_info || VMIX_LayersEnable[0] != 1)
+        {
+            if (refused++ < 3)
+                dbg("hud: Canon's graphics not hidden: layer 0 %x (on %d), ours %x", (int) VMIX_Layers[0],
+                    (int) VMIX_LayersEnable[0], (int) rgb_vram_info);
+            return;
+        }
+        VMIX_LayersEnable[0] = 0;
+        canon_layer_off = 1;
+        if (LiveViewApp_dialog) redraw();   /* Canon's LiveView screen again, without it */
+        dbg("hud: Canon's graphics hidden (Ximr layer 0 off, %s); its AF frame (layer 1) %s", why,
+            VMIX_LayersEnable[1] ? "on" : "off now");
+    }
+    else if (hide && VMIX_LayersEnable[0] != 0)
+    {
+        VMIX_LayersEnable[0] = 0;           /* turned on again by someone else: off again */
+        if (again++ % 50 == 0) dbg("hud: Canon's graphics layer was on again, off (seen %d times)", again);
+    }
+    else if (!hide && canon_layer_off)
+    {
+        if (VMIX_LayersEnable[0] == 0) VMIX_LayersEnable[0] = 1;
+        canon_layer_off = 0;
+        if (LiveViewApp_dialog) redraw();
+        dbg("hud: Canon's graphics back (Ximr layer 0 on, %s)", why);
+    }
+}
+
+/* the proof for the log: what a half-press, AF-ON or another button found, the first few a boot */
+static void canon_layer_log()
+{
+    static int was_half = 0, halves = 0, keys = 0;
+    int half = get_halfshutter_pressed() ? 1 : 0;
+    if (half && !was_half && halves < 6)
+    {
+        halves++;
+        dbg("hud: half-press: Canon's graphics %s (layer 0 on %d, AF frame layer 1 on %d), HUD %d",
+            canon_layer_off ? "hidden by M-Film" : "not hidden", (int) VMIX_LayersEnable[0], (int) VMIX_LayersEnable[1], hud_showing);
+    }
+    was_half = half;
+    int k = hud_key_seen;
+    if (k)
+    {
+        static int seen[8];
+        hud_key_seen = 0;
+        int i;
+        for (i = 0; i < keys && seen[i] != k; i++) ;
+        if (i == keys && keys < 8)          /* each event code once a boot */
+        {
+            seen[keys++] = k;
+            dbg("hud: button %x: Canon's graphics %s (layer 0 on %d, AF frame layer 1 on %d)", k,
+                canon_layer_off ? "hidden by M-Film" : "not hidden", (int) VMIX_LayersEnable[0], (int) VMIX_LayersEnable[1]);
+        }
+    }
+}
+#endif
+
 /* one HUD refresh; called from the main loop */
 static void hud_step()
 {
@@ -3590,6 +3759,11 @@ static void hud_step()
             if (unasked) hud_dirty = 1;
         }
     }
+#ifdef CONFIG_R
+    /* the R's Canon GUI layer follows the hold (above); the film OS's pages cover the screen themselves */
+    canon_layer(canon_held && !ui_running, "the HUD holds Canon's screen");
+    canon_layer_log();
+#endif
 
     /* the plate off (LiveView on, or a Canon menu over it): hand the screen back */
     if (plate_drawn && !plate)
@@ -3808,6 +3982,9 @@ int handle_filmroll_keys(struct event *event)
         int now = get_ms_clock();
         last_key_ms = now ? now : 1;
     }
+#ifdef CONFIG_R
+    if (!ui_running && canon_layer_off && event->param && !hud_key_seen) hud_key_seen = event->param;   /* AF-ON's code, for the log */
+#endif
     if (ui_running)
     {
 #ifdef BGMT_UNPRESS_LEFT
@@ -4126,6 +4303,7 @@ static void filmroll_task()
     {
         poll_frames();
         display_watch();
+        screen_dim_check();
 #ifdef CONFIG_R
         raw_check_step();
 #endif
